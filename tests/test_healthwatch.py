@@ -218,3 +218,57 @@ def test_go_version_reader(tmp_path):
     g = tmp_path / "notgo"
     g.write_bytes(b"\x7fELF" + b"\0" * 64)
     assert hw._go_version(str(g)) is None
+
+
+# --- llm_gpu: which GPU holds the loaded LLM weights -------------------------
+
+GB = 2**30
+DGPU = {"name": "AMD Radeon RX 7900 XTX", "luid": "0x00000000_0x00cc7db5", "vram": 24 * GB}
+IGPU = {"name": "AMD Radeon(TM) Graphics", "luid": "0x00000000_0x000195b2", "vram": 2 * GB}
+
+
+def _probe(procs, displays=()):
+    return {"adapters": [DGPU, IGPU], "displays": list(displays), "procs": procs}
+
+
+def _proc(luid, dedicated, shared, name="llama-server", pid=3988):
+    return {"pid": pid, "name": name, "luid": luid,
+            "dedicated": int(dedicated * GB), "shared": int(shared * GB)}
+
+
+def test_llm_gpu_fails_on_the_integrated_gpu():
+    # 2026-11-27 as measured: 1.8 GB dedicated + 5.7 GB shared on the iGPU, no monitor.
+    r = hw.assess_llm_gpu(_probe([_proc(IGPU["luid"], 1.8, 5.7)]))
+    assert r.ok is False
+    assert "AMD Radeon(TM) Graphics, not AMD Radeon RX 7900 XTX" in r.summary
+    assert "no display attached to any GPU" in r.summary
+
+
+def test_llm_gpu_fails_when_spilled_to_system_ram():
+    r = hw.assess_llm_gpu(_probe([_proc(DGPU["luid"], 3.0, 4.0)]))
+    assert r.ok is False and "spilled to system RAM" in r.summary
+
+
+def test_llm_gpu_ok_in_discrete_vram_and_names_displays():
+    r = hw.assess_llm_gpu(_probe(
+        [_proc(DGPU["luid"], 7.2, 0.2), _proc(DGPU["luid"], 0.1, 0.05, name="dwm", pid=1)],
+        displays=[{"adapter": IGPU["name"], "primary": True}]))
+    assert r.ok is True
+    assert "7.2 GB in AMD Radeon RX 7900 XTX VRAM" in r.summary
+    assert "RX 7900 XTX drives no display" in r.summary
+    assert "dwm" not in r.summary   # not a model process
+
+
+def test_llm_gpu_no_model_and_no_probe():
+    assert hw.assess_llm_gpu(_probe([])).ok is True
+    assert "no local model loaded" in hw.assess_llm_gpu(_probe([])).summary
+    assert hw.assess_llm_gpu(None).ok is None   # off WSL: skipped, never an incident
+
+
+def test_gpu_probe_unwraps_single_objects_and_trailing_noise(monkeypatch):
+    out = json.dumps({"adapters": DGPU, "displays": None,
+                      "procs": _proc(DGPU["luid"], 7, 0)}) + "\n#< CLIXML\n<Objs/>"
+    monkeypatch.setattr(hw.os.path, "exists", lambda p: True)
+    monkeypatch.setattr(hw, "sh", lambda cmd, timeout=30: (0, out))
+    p = hw.gpu_probe()
+    assert p["adapters"] == [DGPU] and p["displays"] == [] and len(p["procs"]) == 1

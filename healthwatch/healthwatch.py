@@ -69,6 +69,8 @@ API_HEADERS = {"X-Photosearch-Source": "healthwatch",
                "X-Photosearch-Intent": "health watcher probe"}
 INCIDENT_RETENTION_DAYS = 90
 REMIND_AFTER_S = 24 * 3600
+POWERSHELL = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+LMS_EXE = os.environ.get("HEALTHWATCH_LMS", "/mnt/c/Users/mattn/.lmstudio/bin/lms.exe")
 
 
 def default_state_dir(role: str) -> Path:
@@ -481,7 +483,7 @@ def notify(ctx: Ctx, title: str, body: str, priority: str, tags: list) -> bool:
 
 
 def _windows_toast(title: str, body: str) -> bool:
-    ps = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+    ps = POWERSHELL
     if not os.path.exists(ps):
         return False
     esc = lambda s: s.replace("'", "''").replace("\n", " ")[:250]
@@ -1102,6 +1104,148 @@ def collect_nas_watcher(ctx: Ctx) -> dict:
          f"tail -40 {NAS_STATE_DIR}/status.md"], timeout=20)[1]}
 
 
+# Processes that hold LLM weights in GPU memory (LM Studio's llama-server, Ollama's runner).
+MODEL_PROC_RE = re.compile(r"llama|ollama|lm ?studio|lmstudio|vllm|mlx", re.I)
+MODEL_MIN_BYTES = 512 * 2**20     # below this a process is a UI, not a loaded model
+SPILL_FRACTION = 0.25             # shared (system RAM) share of a model's footprint that counts as spilled
+
+# One PowerShell pass: every display adapter (name, LUID, VRAM), the displays attached
+# to the desktop, and per-process GPU memory by adapter. The LUID is device property
+# {60B193CB-...} 2; perf counters name adapters only by LUID, so this joins the two.
+_GPU_PROBE_PS = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+$ProgressPreference = 'SilentlyContinue'
+$adapters = @(Get-PnpDevice -Class Display -PresentOnly | ForEach-Object {
+  $id = $_.InstanceId
+  $l = (Get-PnpDeviceProperty -InstanceId $id -KeyName '{60B193CB-5276-4D0F-96FC-F173ABAD3EC6} 2').Data
+  $drv = (Get-PnpDeviceProperty -InstanceId $id -KeyName 'DEVPKEY_Device_Driver').Data
+  $vram = $null
+  if ($drv) { $vram = (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\Class\$drv").'HardwareInformation.qwMemorySize' }
+  $luid = ''
+  if ($l) { $luid = '0x{0:x8}_0x{1:x8}' -f ([uint64]$l -shr 32), ([uint64]$l -band 0xffffffff) }
+  [pscustomobject]@{ name = $_.FriendlyName; luid = $luid; vram = [uint64]$vram }
+})
+Add-Type -TypeDefinition @"
+using System; using System.Runtime.InteropServices;
+public static class HwDisp {
+  [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
+  public struct DD { public int cb;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst=32)] public string DeviceName;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst=128)] public string DeviceString;
+    public int StateFlags;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst=128)] public string DeviceID;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst=128)] public string DeviceKey; }
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+  public static extern bool EnumDisplayDevices(string dev, uint i, ref DD dd, uint flags);
+}
+"@
+$displays = @()
+for ($i = 0; $i -lt 16; $i++) {
+  $d = New-Object HwDisp+DD; $d.cb = [Runtime.InteropServices.Marshal]::SizeOf($d)
+  if (-not [HwDisp]::EnumDisplayDevices($null, $i, [ref]$d, 0)) { break }
+  if ($d.StateFlags -band 1) { $displays += [pscustomobject]@{ adapter = $d.DeviceString; primary = [bool]($d.StateFlags -band 4) } }
+}
+$mem = @{}
+foreach ($s in (Get-Counter '\GPU Process Memory(*)\Dedicated Usage','\GPU Process Memory(*)\Shared Usage').CounterSamples) {
+  if ($s.InstanceName -notmatch '^pid_(\d+)_luid_(0x[0-9a-f]+_0x[0-9a-f]+)') { continue }
+  $k = "$($Matches[1])|$($Matches[2])"
+  if (-not $mem[$k]) { $mem[$k] = @{ dedicated = 0; shared = 0 } }
+  if ($s.Path -like '*dedicated usage') { $mem[$k].dedicated += $s.RawValue } else { $mem[$k].shared += $s.RawValue }
+}
+$procs = @()
+foreach ($k in $mem.Keys) {
+  $v = $mem[$k]
+  if (($v.dedicated + $v.shared) -lt 268435456) { continue }
+  $p, $luid = $k -split '\|'
+  $procs += [pscustomobject]@{ pid = [int]$p; name = (Get-Process -Id $p).ProcessName; luid = $luid; dedicated = [uint64]$v.dedicated; shared = [uint64]$v.shared }
+}
+[pscustomobject]@{ adapters = $adapters; displays = $displays; procs = $procs } | ConvertTo-Json -Depth 4 -Compress
+"""
+
+
+def gpu_probe() -> Optional[dict]:
+    """Windows-side GPU facts (see _GPU_PROBE_PS), or None off WSL / on failure."""
+    if not os.path.exists(POWERSHELL):
+        return None
+    import base64
+    enc = base64.b64encode(_GPU_PROBE_PS.encode("utf-16-le")).decode()
+    rc, out = sh([POWERSHELL, "-NoProfile", "-NonInteractive", "-EncodedCommand", enc], timeout=60)
+    start = out.find("{")
+    if rc != 0 or start < 0:
+        return None
+    try:   # raw_decode: PowerShell may print stray CLIXML after the JSON
+        data, _ = json.JSONDecoder().raw_decode(out[start:])
+    except ValueError:
+        return None
+    for k in ("adapters", "displays", "procs"):   # ConvertTo-Json unwraps 1-element arrays
+        v = data.get(k)
+        data[k] = [] if v is None else v if isinstance(v, list) else [v]
+    return data
+
+
+def _gb(n: float) -> str:
+    return f"{n / 2**30:.1f} GB"
+
+
+def assess_llm_gpu(probe: Optional[dict]) -> Result:
+    """Are the loaded LLM weights on the big discrete GPU, in its own VRAM?
+
+    The expected GPU is the adapter with the most VRAM. A model process whose memory
+    sits mostly on another adapter (the iGPU), or mostly in shared system RAM, fails.
+    """
+    if probe is None:
+        return Result(None, "skipped: no Windows GPU probe (not WSL, or PowerShell failed)")
+    adapters = {a["luid"]: a for a in probe["adapters"] if a.get("luid")}
+    if not adapters:
+        return Result(None, "skipped: no display adapters reported")
+    best = max(adapters.values(), key=lambda a: a.get("vram") or 0)
+    with_display = sorted({d["adapter"] for d in probe["displays"]})
+    if not with_display:
+        disp = "no display attached to any GPU"
+    elif best["name"] not in with_display:
+        disp = f"{best['name']} drives no display (displays on: {', '.join(with_display)})"
+    else:
+        disp = f"displays on: {', '.join(with_display)}"
+
+    per_pid: dict = {}
+    for p in probe["procs"]:
+        if MODEL_PROC_RE.search(p.get("name") or ""):
+            per_pid.setdefault((p["pid"], p["name"]), []).append(p)
+    problems, fine = [], []
+    for (pid, name), rows in sorted(per_pid.items()):
+        total = sum(r["dedicated"] + r["shared"] for r in rows)
+        if total < MODEL_MIN_BYTES:
+            continue
+        top = max(rows, key=lambda r: r["dedicated"] + r["shared"])
+        where = adapters.get(top["luid"], {}).get("name", top["luid"])
+        foot = top["dedicated"] + top["shared"]
+        label = f"{name} (pid {pid})"
+        if top["luid"] != best["luid"]:
+            problems.append(f"{label} holds {_gb(foot)} on {where}, not {best['name']}")
+        elif top["shared"] > SPILL_FRACTION * foot:
+            problems.append(f"{label} has {_gb(top['shared'])} of {_gb(foot)} spilled to "
+                            f"system RAM on {where}")
+        else:
+            fine.append(f"{label} {_gb(top['dedicated'])} in {where} VRAM")
+    if problems:
+        return Result(False, "; ".join(problems) + f" [{disp}]")
+    if fine:
+        return Result(True, "; ".join(fine) + f" [{disp}]")
+    return Result(True, f"no local model loaded [{disp}]")
+
+
+def check_llm_gpu(ctx: Ctx) -> Result:
+    return assess_llm_gpu(gpu_probe())
+
+
+def collect_llm_gpu(ctx: Ctx) -> dict:
+    ev = {"gpu-probe": json.dumps(gpu_probe(), indent=2)}
+    if os.path.exists(LMS_EXE):
+        ev["lms-ps"] = sh([LMS_EXE, "ps"], timeout=30)[1]
+        ev["lms-runtime-survey"] = sh([LMS_EXE, "runtime", "survey"], timeout=60)[1]
+    return ev
+
+
 DESKTOP_CHECKS = [
     Check("nas_reachable", check_nas_reachable, """\
 LAN ok but Tailscale down = the NAS's tailscaled died (see the NAS watcher's
@@ -1131,6 +1275,21 @@ The NAS watcher (root systemd timer healthwatch.timer) has stopped updating
 status.md. It runs from the repo checkout, so a bad `git pull` can break it:
 run `sudo python3 healthwatch/healthwatch.py check --role nas` on the NAS.""",
           collect=collect_nas_watcher, debounce=3),
+    Check("llm_gpu", check_llm_gpu, """\
+A loaded LLM (LM Studio's llama-server, Ollama's runner) is not in the VRAM of
+the GPU with the most memory (the RX 7900 XTX). On the integrated Radeon, or
+spilled into shared system RAM, a vision request takes 10-30 s alone and the
+fleet's 3 parallel requests blow the workers' 120 s timeout: the logs say
+"openai chat exceeded 120s wall-clock" and photos are deferred, never failed,
+so it looks like "workers can't reach LM Studio".
+Known cause (2026-11-27): no monitor on the 7900 XTX, so Windows made the iGPU
+primary, the Vulkan runtime listed it first, and LM Studio's GPU setting (pinned
+by index, "GPU 0") moved onto it. The summary says which GPU drives a display.
+Fix: LM Studio > Settings > Hardware: enable the RX 7900 XTX, disable Radeon(TM)
+Graphics; eject and reload the models; restart the fleet. A dummy plug or
+virtual display on the 7900 XTX prevents it. Evidence: gpu-probe, `lms ps`,
+`lms runtime survey` (order = GPU index). Notes: docs/notes/healthwatch.md.""",
+          collect=collect_llm_gpu, debounce=1),
 ]
 
 
