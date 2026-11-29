@@ -148,6 +148,21 @@
       width: 140px;
     }
     .filter-input:focus { border-color: var(--accent); }
+    .person-chip {
+      display: inline-flex; align-items: center; gap: 4px;
+      padding: 3px 4px 3px 10px;
+      background: var(--surface2);
+      border: 1px solid var(--accent);
+      border-radius: 999px;
+      font-size: 13px; color: var(--text);
+      white-space: nowrap;
+    }
+    .person-chip button, .person-chip-clear {
+      background: none; border: none; color: var(--text-muted);
+      cursor: pointer; font-size: 14px; line-height: 1; padding: 0 4px;
+    }
+    .person-chip button:hover, .person-chip-clear:hover { color: var(--accent); }
+    .person-chip-clear { font-size: 12px; text-decoration: underline; }
 
     .stats-bar {
       font-size: 13px;
@@ -628,7 +643,8 @@
       const p = new URLSearchParams(window.location.search);
       return {
         q: p.get('q') || '',
-        person: p.get('person') || '',
+        // Repeatable: ?person=A&person=B means photos with ALL of them.
+        person: p.getAll('person').filter(Boolean),
         color: p.get('color') || '',
         location: p.get('location') || '',
         date_from: p.get('date_from') || '',
@@ -736,7 +752,7 @@
       // Video subject-share controls exist only when the server says so.
       const shareOn = !!stats && stats.video_subject_share === true;
       const shareMediaOk = mediaFilter !== 'photo';
-      const focusOn = shareOn && shareMediaOk && !!personFilter;
+      const focusOn = shareOn && shareMediaOk && personFilter.length > 0;
       const subjectOn = shareOn && shareMediaOk;
       // Subject typeahead: the distinct labels, fetched once (server-cached).
       const [subjectLabels, setSubjectLabels] = useState([]);
@@ -1001,12 +1017,12 @@
         if (sortVal === 'focus_desc' && !focusOn) sortVal = 'date_desc';
         if (sortVal === 'subject_desc' && !share.subject) sortVal = 'date_desc';
         if ((sortVal === 'steadiest' || sortVal === 'least_noisy') && mediaFilter !== 'video') sortVal = 'date_desc';
-        if (!query && !personFilter && !colorFilter && !locationFilter && !cameraFilter && !share.subject
+        if (!query && !personFilter.length && !colorFilter && !locationFilter && !cameraFilter && !share.subject
             && mediaFilter !== 'video' && !dateFrom && !dateTo && mqVal == null && maVal == null && mdaVal == null && !matchSource
             && sortBy !== 'aesthetic_desc' && sortBy !== 'subject_aesthetic_desc') return null;
         const params = new URLSearchParams();
         if (query) params.set('q', query);
-        if (personFilter) params.set('person', personFilter);
+        personFilter.forEach(n => params.append('person', n));
         if (colorFilter) params.set('color', colorFilter);
         if (locationFilter) params.set('location', locationFilter);
         if (cameraFilter) params.set('camera', cameraFilter);
@@ -1045,7 +1061,7 @@
         window.history.pushState(null, '', newUrl);
 
         // Date-only searches return all photos (no limit needed).
-        const isDateOnly = dateFrom && !query && !personFilter && !colorFilter
+        const isDateOnly = dateFrom && !query && !personFilter.length && !colorFilter
                            && !locationFilter && !minQuality && !minAesthetic;
         if (!isDateOnly) {
           params.set('limit', String(PAGE_SIZE));
@@ -1081,7 +1097,7 @@
         // reloading restores both the Ask text and the filter bar).
         const askUrl = new URLSearchParams();
         askUrl.set('ask', q);
-        if (personFilter) askUrl.set('person', personFilter);
+        personFilter.forEach(n => askUrl.append('person', n));
         if (matchSource) askUrl.set('match_source', matchSource);
         if (colorFilter) askUrl.set('color', colorFilter);
         if (locationFilter) askUrl.set('location', locationFilter);
@@ -1118,7 +1134,7 @@
         // feeds these into every search the agent runs (not a post-filter on
         // its results), so e.g. a chosen camera can't be dropped.
         const askFilters = {};
-        if (personFilter) askFilters.people = [personFilter];
+        if (personFilter.length) askFilters.people = personFilter.slice();
         if (matchSource) askFilters.match_source = matchSource;
         if (colorFilter) askFilters.color = colorFilter;
         if (locationFilter) askFilters.location = locationFilter;
@@ -1234,7 +1250,7 @@
         if (p.ask) {
           hasAutoSearched.current = true;
           runAsk();
-        } else if (p.q || p.person || p.color || p.location || p.camera || p.media === 'video' || p.subject || p.date_from || p.date_to || p.min_quality || p.match_source) {
+        } else if (p.q || p.person.length || p.color || p.location || p.camera || p.media === 'video' || p.subject || p.date_from || p.date_to || p.min_quality || p.match_source) {
           hasAutoSearched.current = true;
           doSearch();
         }
@@ -1421,19 +1437,36 @@
             ),
           ),
           e('div', { className: 'filter-group' },
-            e('span', { className: 'filter-label' }, 'Person:'),
+            e('span', { className: 'filter-label' }, personFilter.length > 1 ? 'People (all):' : 'Person:'),
+            // Multi-select: each chosen person is a removable chip; the
+            // select adds another. Several people = photos with ALL of them.
+            ...personFilter.map(name =>
+              e('span', { key: name, className: 'person-chip' },
+                name,
+                e('button', {
+                  type: 'button', title: 'Remove ' + name,
+                  onClick: () => setPersonFilter(personFilter.filter(n => n !== name)),
+                }, '\u00d7'),
+              )),
             e('select', {
               className: 'filter-input',
-              value: personFilter,
-              onChange: (ev) => setPersonFilter(ev.target.value),
-              style: { width: 160 },
+              value: '',
+              onChange: (ev) => {
+                const name = ev.target.value;
+                if (name && !personFilter.includes(name)) setPersonFilter(personFilter.concat([name]));
+              },
+              style: { width: personFilter.length ? 120 : 160 },
             },
-              e('option', { value: '' }, 'Any'),
-              ...persons.map(p =>
+              e('option', { value: '' }, personFilter.length ? '+ Add person' : 'Any'),
+              ...persons.filter(p => !personFilter.includes(p.name)).map(p =>
                 e('option', { key: p.id, value: p.name },
                   p.name + ' (' + p.photo_count + ')')
               ),
             ),
+            personFilter.length > 1 && e('button', {
+              type: 'button', className: 'person-chip-clear', title: 'Clear all people',
+              onClick: () => setPersonFilter([]),
+            }, 'Clear'),
           ),
           e('div', { className: 'filter-group' },
             e('span', { className: 'filter-label' }, 'Match:'),
@@ -1493,7 +1526,7 @@
           // Video main-subject share (step 6, flag-gated): how much of each
           // video the selected person is the main subject of.
           focusOn && e('div', { className: 'filter-group',
-                                title: 'Videos where ' + personFilter + ' is the MAIN SUBJECT for at least this share of the whole clip, and/or this many seconds (beta)' },
+                                title: 'Videos where ' + personFilter.join(' and ') + (personFilter.length > 1 ? ' are each' : ' is') + ' the MAIN SUBJECT for at least this share of the whole clip, and/or this many seconds (beta)' },
             e('span', { className: 'filter-label' }, 'Main subject \u2265'),
             e('input', {
               className: 'filter-input', type: 'number', placeholder: '%',

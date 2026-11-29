@@ -84,3 +84,39 @@ def test_api_stats_has_three_new_counters(tmp_path, monkeypatch):
     assert body["category_tagged"] == 1
     assert body["visual_tagged"] == 1
     assert body["keyword_tagged"] == 1
+
+
+def test_api_search_repeated_person_intersects(tmp_path, monkeypatch):
+    """?person=A&person=B returns only photos with BOTH people; an unknown
+    name in the set matches nothing rather than being dropped."""
+    db_path = str(tmp_path / "x.db")
+    monkeypatch.setenv("PHOTOSEARCH_DB", db_path)
+    from photosearch import web
+    monkeypatch.setattr(web, "_db_path", db_path, raising=False)
+
+    from photosearch.db import PhotoDB
+    with PhotoDB(db_path) as db:
+        db.conn.executemany(
+            "INSERT INTO photos (id, filepath, filename, date_taken) VALUES (?, ?, ?, ?)",
+            [(1, "a.jpg", "a.jpg", "2024-01-01"), (2, "b.jpg", "b.jpg", "2024-01-02"),
+             (3, "c.jpg", "c.jpg", "2024-01-03")])
+        ann = db.conn.execute("INSERT INTO persons (name) VALUES ('Ann')").lastrowid
+        bob = db.conn.execute("INSERT INTO persons (name) VALUES ('Bob')").lastrowid
+        db.conn.executemany(
+            "INSERT INTO faces (photo_id, person_id, bbox_top, bbox_right, bbox_bottom, "
+            "bbox_left, match_source) VALUES (?, ?, 0, 10, 10, 0, 'manual')",
+            [(1, ann), (1, bob), (2, ann), (3, bob)])
+        db.conn.commit()
+
+    from fastapi.testclient import TestClient
+    client = TestClient(web.app)
+
+    def ids(qs):
+        r = client.get("/api/search?" + qs)
+        assert r.status_code == 200, r.text
+        return sorted(item["id"] for item in r.json().get("results", []))
+
+    assert ids("person=Ann") == [1, 2]
+    assert ids("person=Ann&person=Bob") == [1]
+    assert ids("person=Ann&person=Ann") == [1, 2]
+    assert ids("person=Ann&person=Nobody") == []

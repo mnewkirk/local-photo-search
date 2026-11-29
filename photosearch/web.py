@@ -428,7 +428,8 @@ def _cache_bytes_atomic(path: str, data: bytes) -> None:
 @app.get("/api/search")
 def api_search(
     q: Optional[str] = Query(None, description="Semantic search query"),
-    person: Optional[str] = Query(None, description="Person name"),
+    person: Optional[list[str]] = Query(None, description=(
+        "Person name; repeat (?person=A&person=B) for photos with ALL of them")),
     color: Optional[str] = Query(None, description="Color name or hex"),
     place: Optional[str] = Query(None, description="Place name"),
     limit: int = Query(1000, ge=1, le=5000),
@@ -468,10 +469,16 @@ def api_search(
     tag: Optional[str] = Query(None, deprecated=True, description="Deprecated; use category"),
 ):
     """Search photos using any combination of criteria."""
+    # One person keeps the by-name path; several are AND-intersected by id
+    # (search_by_all_persons). An unknown name matches nothing, like the
+    # single-person path, rather than being dropped from the intersection.
+    people = list(dict.fromkeys(n.strip() for n in (person or []) if n and n.strip()))
+    person = people[0] if len(people) == 1 else None
+    person_ids = None
     logger.info(
         "SEARCH REQUEST  q=%r  person=%r  color=%r  place=%r  limit=%d  "
         "min_score=%.3f  min_quality=%s  sort_quality=%s  date_from=%s  date_to=%s  location=%r",
-        q, person, color, place, limit, min_score, min_quality, sort_quality,
+        q, people, color, place, limit, min_score, min_quality, sort_quality,
         date_from, date_to, location,
     )
 
@@ -495,7 +502,7 @@ def api_search(
         raise HTTPException(400, f"{', '.join(share_used)}: the video subject "
                                  f"share is disabled (set {VIDEO_SUBJECT_SHARE_ENV}=1)")
 
-    if not any([q, person, color, place, category, visual_tag, keyword, camera,
+    if not any([q, people, color, place, category, visual_tag, keyword, camera,
                 subject, min_quality is not None, date_from, date_to, location,
                 min_aesthetic is not None, min_technical is not None,
                 min_composition is not None, min_impact is not None, style_tag,
@@ -520,11 +527,18 @@ def api_search(
         raise HTTPException(400, str(e))
 
     with _get_db() as db:
+        if len(people) > 1:
+            found = [db.get_person_by_name(n) for n in people]
+            if not all(found):
+                return {"results": [], "count": 0, "total": 0, "offset": offset,
+                        "limit": limit, "has_more": False}
+            person_ids = [p["id"] for p in found]
         try:
             results, total = search_combined(
                 db=db,
                 query=q,
                 person=person,
+                person_ids=person_ids,
                 color=color,
                 place=place,
                 limit=limit,
