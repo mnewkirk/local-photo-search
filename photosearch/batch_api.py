@@ -221,6 +221,69 @@ def list_batches_endpoint(include_dismissed: bool = Query(False)):
 
 
 # ---------------------------------------------------------------------------
+# Catch-up summary + run marker. Declared BEFORE "/{batch_id}" so "catchup"
+# is never parsed as an int id. NAS-authoritative like every route here.
+# ---------------------------------------------------------------------------
+
+_CATCHUP_LIST_LIMIT = 50
+
+
+class CatchupRunRequest(BaseModel):
+    passes: list[str]
+    launched_from: Optional[str] = None
+
+
+class CatchupEndRequest(BaseModel):
+    reason: str
+
+
+@router.get("/catchup")
+def catchup_summary_endpoint():
+    if _nas_url():
+        return _proxy("GET", "/api/batches/catchup")
+    with _get_db() as db:
+        status = ingest_batches.read_catchup_status(db)
+        if status is not None:
+            # The bulky per-batch maps are for the catch-up worker, not the page.
+            status = {k: v for k, v in status.items()
+                      if k not in ("settled", "failures")}
+        return {
+            "candidates": len(ingest_batches.catchup_candidates(db)),
+            "status": status,
+            "run": ingest_batches.live_catchup_run(db),
+            "list_limit": _CATCHUP_LIST_LIMIT,
+        }
+
+
+@router.post("/catchup/run")
+def catchup_run_endpoint(body: CatchupRunRequest):
+    if _nas_url():
+        return _proxy("POST", "/api/batches/catchup/run",
+                      json_body={"passes": body.passes,
+                                 "launched_from": body.launched_from})
+    from .batch_state import WORKER_PASSES
+    bad = [p for p in body.passes if p not in WORKER_PASSES]
+    if bad:
+        raise HTTPException(400, f"unknown pass(es): {', '.join(bad)}")
+    with _get_db() as db:
+        try:
+            run = ingest_batches.start_catchup_run(
+                db, body.passes, body.launched_from)
+        except ingest_batches.CatchupRunning as exc:
+            raise HTTPException(409, str(exc))
+    return {"run": run}
+
+
+@router.post("/catchup/end")
+def catchup_end_endpoint(body: CatchupEndRequest):
+    if _nas_url():
+        return _proxy("POST", "/api/batches/catchup/end",
+                      json_body={"reason": body.reason})
+    with _get_db() as db:
+        return {"run": ingest_batches.end_live_catchup_run(db, body.reason)}
+
+
+# ---------------------------------------------------------------------------
 # GET /api/batches/{id} — cached derived state
 # ---------------------------------------------------------------------------
 

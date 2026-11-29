@@ -516,3 +516,90 @@ class TestBlockedAndInvalidateProxy:
         assert resp.json() == {"batch_id": batch_id, "invalidated": True}
         assert nas["calls"][0]["method"] == "POST"
         assert nas["calls"][0]["url"].endswith(f"/api/batches/{batch_id}/invalidate")
+
+
+# =========================================================================
+# Catch-up summary and run-marker endpoints
+# =========================================================================
+
+class TestCatchupEndpoints:
+    def test_catchup_get_shape(self, client, db):
+        _make_batch(db)
+        ingest_batches.write_catchup_status(
+            db, {"settled": {"1": ["clip"]}, "failures": {"1": 2}, "total": 5})
+        resp = client.get("/api/batches/catchup")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert set(data) == {"candidates", "status", "run", "list_limit"}
+        assert data["candidates"] >= 1
+        assert data["list_limit"] == 50
+        assert data["run"] is None
+        assert data["status"]["total"] == 5
+        assert "checked_at" in data["status"]
+        assert "settled" not in data["status"]
+        assert "failures" not in data["status"]
+
+    def test_catchup_get_without_status(self, client):
+        data = client.get("/api/batches/catchup").json()
+        assert data["status"] is None
+
+    def test_catchup_route_not_shadowed_by_batch_id(self, client):
+        assert client.get("/api/batches/catchup").status_code == 200
+
+    def test_catchup_run_starts_and_shows_in_get(self, client):
+        resp = client.post("/api/batches/catchup/run",
+                           json={"passes": ["clip"], "launched_from": "desktop"})
+        assert resp.status_code == 200
+        run = resp.json()["run"]
+        assert run["passes"] == ["clip"]
+        assert client.get("/api/batches/catchup").json()["run"]["run_id"] == run["run_id"]
+
+    def test_catchup_run_conflict(self, client):
+        body = {"passes": ["clip"], "launched_from": None}
+        assert client.post("/api/batches/catchup/run", json=body).status_code == 200
+        assert client.post("/api/batches/catchup/run", json=body).status_code == 409
+
+    def test_catchup_run_rejects_unknown_pass(self, client):
+        resp = client.post("/api/batches/catchup/run",
+                           json={"passes": ["clip", "bogus"], "launched_from": None})
+        assert resp.status_code == 400
+        assert "bogus" in resp.json()["detail"]
+        assert client.get("/api/batches/catchup").json()["run"] is None
+
+    def test_catchup_end(self, client):
+        assert client.post("/api/batches/catchup/end",
+                           json={"reason": "done"}).json() == {"run": None}
+        run = client.post("/api/batches/catchup/run",
+                          json={"passes": ["clip"], "launched_from": None}).json()["run"]
+        ended = client.post("/api/batches/catchup/end",
+                            json={"reason": "done"}).json()["run"]
+        assert ended["run_id"] == run["run_id"]
+        assert ended["ended_at"] is not None
+        assert client.get("/api/batches/catchup").json()["run"] is None
+
+    def test_catchup_proxies_in_replica_mode(self, client, db, monkeypatch):
+        monkeypatch.setenv("PHOTOSEARCH_NAS_URL", "http://nas.example")
+        calls = []
+
+        def fake(method, path, *, params=None, json_body=None):
+            calls.append((method, path, json_body))
+            return {"proxied": True}
+
+        monkeypatch.setattr(batch_api, "_proxy", fake)
+        run_body = {"passes": ["clip"], "launched_from": "desktop"}
+        assert client.get("/api/batches/catchup").json() == {"proxied": True}
+        assert client.post("/api/batches/catchup/run", json=run_body).json() == {"proxied": True}
+        assert client.post("/api/batches/catchup/end", json={"reason": "x"}).json() == {"proxied": True}
+        assert calls == [
+            ("GET", "/api/batches/catchup", None),
+            ("POST", "/api/batches/catchup/run", run_body),
+            ("POST", "/api/batches/catchup/end", {"reason": "x"}),
+        ]
+        assert ingest_batches.live_catchup_run(db) is None
+
+
+def test_request_intent_rules():
+    from photosearch.request_intent import infer_intent
+    assert infer_intent("GET", "/api/batches/catchup", "") == "Load the catch-up summary"
+    assert infer_intent("POST", "/api/batches/catchup/run", "") == "Record a catch-up fleet run"
+    assert infer_intent("POST", "/api/batches/catchup/end", "") == "End the catch-up fleet run"
