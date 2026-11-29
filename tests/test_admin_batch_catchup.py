@@ -133,6 +133,24 @@ def test_marker_ended_when_launch_fails(client, db, launch):
     assert launch["kick"] == []
 
 
+def test_marker_kept_when_launch_times_out(client, db, launch, monkeypatch):
+    """A 504 means the fleet may still come up: ending the marker would let
+    a second click relaunch and kill it."""
+    _make_batch(db)
+
+    def slow(cmd, **kw):
+        if "--alive" in cmd:
+            return _R(returncode=1)
+        raise admin.subprocess.TimeoutExpired(cmd, 180)
+
+    monkeypatch.setattr(admin.subprocess, "run", slow)
+    r = client.post("/api/admin/batch-catchup", json={})
+    assert r.status_code == 504
+    live = ingest_batches.live_catchup_run(db)
+    assert live is not None and live["ended_at"] is None
+    assert launch["kick"] == []
+
+
 def test_double_click_launches_once(client, db, launch, monkeypatch):
     _make_batch(db)
     calls = []
@@ -319,6 +337,8 @@ def test_workers_start_empty_people_filter_400(client, db, launch):
     r = client.post("/api/admin/workers/start",
                     json={"passes": ["clip"], "filters": {"people": []}})
     assert r.status_code == 400
+    assert r.json()["detail"] == ("filters given but none map to a worker flag — "
+                                  "refusing an unscoped fleet")
     assert launch["run"] == []
 
 

@@ -177,6 +177,7 @@ def test_workers_start_passes_flags_to_run_workers(monkeypatch):
     monkeypatch.setattr(A, "_fleet_server_url", lambda: "http://nas:8000")
     monkeypatch.setattr(A, "_native_repo_dir", lambda: ".")
     monkeypatch.setattr(A, "_fleet_env", lambda: {})
+    monkeypatch.setattr(A, "_catchup_run_live", lambda: None)  # no test DB here
 
     req = A.WorkersStartRequest(passes=["clip", "quality"], count=2,
                                 sequential=True, stay_alive=True)
@@ -200,6 +201,7 @@ def test_workers_start_defaults_sequential_exit_when_drained(monkeypatch):
     monkeypatch.setattr(A, "_fleet_server_url", lambda: "http://nas:8000")
     monkeypatch.setattr(A, "_native_repo_dir", lambda: ".")
     monkeypatch.setattr(A, "_fleet_env", lambda: {})
+    monkeypatch.setattr(A, "_catchup_run_live", lambda: None)  # no test DB here
 
     A.admin_workers_start(A.WorkersStartRequest(passes=["clip"], count=1))
     assert "--sequential" in seen["cmd"]

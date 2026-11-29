@@ -105,6 +105,7 @@ def test_workers_start_sorts_passes_into_dependency_order(monkeypatch, tmp_path)
     seen = {}
     monkeypatch.setattr(admin_api, "_run_workers_script", lambda: str(script))
     monkeypatch.setattr(admin_api, "_fleet_env", lambda: {})
+    monkeypatch.setattr(admin_api, "_catchup_run_live", lambda: None)  # no test DB here
 
     class _P:
         returncode = 0

@@ -1889,6 +1889,18 @@ def admin_batch_catchup(req: BatchCatchupRequest):
             fleet = admin_workers_start(WorkersStartRequest(
                 passes=passes, count=req.count, filters={"catchup": True},
                 sequential=True), _catchup=True)
+        except HTTPException as exc:
+            if exc.status_code == 504:
+                # "worker launch timed out (still starting?)": the fleet may
+                # yet come up. Keep the marker; heartbeat/claim staleness
+                # retires it if nothing ever claims.
+                raise
+            try:
+                _end_catchup_run("launch failed")
+            except Exception:  # noqa: BLE001 — the launch error is the one to raise
+                logger.warning("could not end catch-up marker after a failed launch",
+                               exc_info=True)
+            raise
         except BaseException:
             try:
                 _end_catchup_run("launch failed")
