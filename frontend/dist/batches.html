@@ -693,6 +693,78 @@
     // ---------------------------------------------------------------------
     // Page
     // ---------------------------------------------------------------------
+    // ---------------------------------------------------------------------
+    // Catch-up card — one button that advances every unfinished batch. The
+    // status line comes from the server's twice-hourly check; `run` is live
+    // while a catch-up owns the fleet (per-batch Launch fleet is then 409).
+    // ---------------------------------------------------------------------
+    function agoText(checkedAt) {
+      if (!checkedAt) return 'never';
+      // checked_at is UTC with no zone marker.
+      var t = Date.parse(String(checkedAt).replace(' ', 'T') + 'Z');
+      if (isNaN(t)) return 'never';
+      var secs = Math.max(0, Math.round((Date.now() - t) / 1000));
+      if (secs < 60) return 'just now';
+      var mins = Math.floor(secs / 60);
+      if (mins < 60) return mins + ' min ago';
+      var hrs = Math.floor(mins / 60);
+      return hrs < 24 ? hrs + ' h ago' : Math.floor(hrs / 24) + ' d ago';
+    }
+
+    // Minutes from now to the next :00 / :30 check.
+    function minsToNextCheck() {
+      var m = new Date().getUTCMinutes();
+      return m < 30 ? 30 - m : 60 - m;
+    }
+
+    function CatchupCard(props) {
+      var d = props.data;
+      if (!d && !props.err) return null;
+      var st = d && d.status;
+      var candidates = d ? (d.candidates || 0) : 0;
+      var live = !!(d && d.run);
+      var disabled = props.busy || live || candidates === 0;
+      var label = live ? 'Catch-up running'
+        : candidates === 0 ? 'Nothing to catch up' : 'Catch up';
+      var line2;
+      if (!d) {
+        line2 = null;
+      } else if (st) {
+        line2 = st.ready + ' of ' + candidates + ' unfinished batches ready · '
+          + st.needs_fleet + ' need a fleet · ' + st.waiting + ' waiting on workers · '
+          + st.blocked + ' blocked'
+          + (st.errors ? ' · ' + st.errors + ' errors' : '')
+          + (st.failed_out ? ' · ' + st.failed_out + ' gave up' : '');
+      } else {
+        line2 = candidates + ' unfinished batches · not checked yet';
+      }
+      return e('div', { className: 'card' },
+        e('div', { className: 'card-head' },
+          e('h2', null, 'Catch-up'),
+          e('span', { className: 'actions' },
+            e('button', {
+              className: 'btn primary', disabled: disabled, onClick: props.onLaunch,
+            }, label),
+            e('label', { className: 'worker-count' },
+              'workers:',
+              e('select', {
+                value: props.workerCount,
+                disabled: disabled,
+                onChange: function (ev) { props.onWorkerCount(parseInt(ev.target.value, 10)); },
+              }, [1, 2, 3, 4, 5, 6, 7, 8].map(function (n) {
+                return e('option', { key: n, value: n }, n);
+              }))))),
+        line2 ? e('div', { className: 'muted' }, line2) : null,
+        st ? e('div', { className: 'muted' },
+          'Last checked ' + agoText(st.checked_at)
+          + ' · next check in ~' + minsToNextCheck() + ' min') : null,
+        d && d.list_limit && candidates > d.list_limit
+          ? e('div', { className: 'muted' },
+              'Showing the newest ' + d.list_limit + '; catch-up covers all '
+              + candidates + '.') : null,
+        props.err ? e('div', { className: 'error' }, props.err) : null);
+    }
+
     function Page() {
       var _l = useState(null);          var list = _l[0];       var setList = _l[1];
       var _s = useState(null);          var sel = _s[0];        var setSel = _s[1];
@@ -720,6 +792,32 @@
         try { localStorage.setItem('batches.workerCount', String(v)); } catch (_) {}
       }
       var selRef = useRef(null);
+
+      var _cu = useState(null);         var catchup = _cu[0];   var setCatchup = _cu[1];
+      var _cue = useState(null);        var catchupErr = _cue[0]; var setCatchupErr = _cue[1];
+      var _cub = useState(false);       var catchupBusy = _cub[0]; var setCatchupBusy = _cub[1];
+
+      // Returns its fetch chain so PS.poll waits for it before re-arming.
+      function loadCatchup(signal) {
+        var opts = signal ? { signal: signal } : undefined;
+        return fetch('/api/batches/catchup', opts)
+          .then(jsonOrThrow)
+          .then(function (d) { setCatchup(d); })
+          .catch(function (ex) {
+            if (ex && ex.name === 'AbortError') return;
+            setCatchupErr(errText(ex));
+          });
+      }
+      useEffect(function () { return PS.poll(loadCatchup, 30000); }, []);
+
+      function launchCatchup() {
+        setCatchupBusy(true);
+        setCatchupErr(null);
+        postJSON('/api/admin/batch-catchup', { count: workerCount })
+          .catch(function (ex) { setCatchupErr(errText(ex)); })
+          .then(function () { return loadCatchup(); })
+          .then(function () { setCatchupBusy(false); });
+      }
 
       function appendLog(text, cls) {
         setLog(function (prev) {
@@ -821,6 +919,12 @@
       // The one action. Which endpoint it means, and whether it is offerable
       // at all, is decided in batch-flow.js so it can be unit-tested.
       var adv = BF.advanceButton(state, { busy: busy || running });
+      // A live catch-up owns the fleet; the server 409s a per-batch launch.
+      if (adv.action === 'launch_fleet' && catchup && catchup.run) {
+        adv = Object.assign({}, adv, {
+          enabled: false, label: 'Catch-up running', reason: '',
+        });
+      }
 
       function advance() {
         var id = selRef.current;
@@ -952,6 +1056,11 @@
             'One dated folder per batch — what still has to happen to it, '
             + 'and whether each step is running, queued, waiting or needs launching.'),
           e(SweepBanner, { sweep: list && list.sweep }),
+          e(CatchupCard, {
+            data: catchup, err: catchupErr, busy: catchupBusy,
+            workerCount: workerCount, onWorkerCount: setWorkerCount,
+            onLaunch: launchCatchup,
+          }),
           e('div', { className: 'card' },
             e('h2', null, 'Batches'),
             batches.length

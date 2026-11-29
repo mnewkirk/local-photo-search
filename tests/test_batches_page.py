@@ -27,3 +27,28 @@ def test_batch_flow_module_is_served(client):
 
 def test_maintenance_page_links_to_the_per_batch_view(client):
     assert 'href: \'/batches\'' in client.get("/admin/maintenance").text
+
+
+def _page(client):
+    return client.get("/batches").text
+
+
+def test_batches_page_has_catchup_card(client):
+    html = _page(client)
+    for needle in (
+        "CatchupCard",
+        "Catch-up running",
+        "need a fleet",
+        "/api/batches/catchup",
+        "/api/admin/batch-catchup",
+        "Nothing to catch up",
+        "not checked yet",
+        "catch-up covers all",
+    ):
+        assert needle in html, needle
+
+
+def test_catchup_card_polls_with_ps_poll_not_setinterval(client):
+    html = _page(client)
+    assert "PS.poll(loadCatchup, 30000)" in html
+    assert "setInterval(" not in html
