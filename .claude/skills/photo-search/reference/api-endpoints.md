@@ -253,6 +253,7 @@ Read when you need a route's path, parameters or response shape.
   the live `run` marker or null, `list_limit`, and `status_stale` (true when
   there is no status, the run that wrote it yielded mid-loop (`partial`), or
   a candidate batch changed after `checked_at`).
+- `GET /api/batches/catchup/live` — Catch-up card's live worker overlay: `{live: false}` with no live run, else `{live, computed_at, passes: {pass: {total, remaining, running}}}` scoped to `catchup_photo_ids`; 45 s memo on the non-blocking `_lock` (`{computing: true}` / `stale`); proxied in replica mode.
 - `POST /api/batches/catchup/run` — `{passes, launched_from}`; writes the run
   marker (ending any stale unended row as `superseded`). 409 while one is
   live, 400 on an unknown pass or `passes: []`.

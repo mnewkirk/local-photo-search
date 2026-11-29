@@ -550,3 +550,147 @@ def test_summary_line_counts_unchanged(db):
         res = _run(db)
     line = batch_catchup.summary_line(res, True)
     assert "1 unchanged" in line
+
+
+# =========================================================================
+# Aggregated step diagram (docs/superpowers/specs/2026-11-29-catchup-card-diagram-design.md)
+# =========================================================================
+
+def _state_with(spec):
+    """A fake batch_state whose steps all read completed (done=eligible=2)
+    except those in `spec`: {step: {state, done, eligible, failed, waiting_on}}."""
+    def make(db, batch_id):
+        batch = ingest_batches.get_batch(db, batch_id)
+        steps = []
+        for s in batch_state.STEP_ORDER:
+            row = {"step": s, "kind": "worker" if s in batch_state.WORKER_PASSES else "nas",
+                   "state": "completed", "total": 2, "eligible": 2, "done": 2,
+                   "remaining": 0, "failed": 0, "waiting_on": None, "detail": None}
+            row.update(spec.get(s, {}))
+            steps.append(row)
+        ready = all(r["state"] == "completed" for r in steps
+                    if r["step"] != "ingest" and r["step"] not in batch_state.OPTIONAL_STEPS)
+        return {"batch": batch, "sweep": None, "ready": ready,
+                "next_action": None if ready else "advance_nas", "steps": steps}
+    return make
+
+
+def _no_advance():
+    return patch.object(batch_catchup.batch_advance, "advance_nas_steps",
+                        lambda db_, batch_id, **kw: {"ran": [], "steps": [], "error": None})
+
+
+def _step(res, name):
+    return next(s for s in res["steps"] if s["step"] == name)
+
+
+def test_steps_sum_worker_counts_and_count_nas_batches(db):
+    b1, _ = _make_batch(db, DIRS[0])
+    b2, _ = _make_batch(db, DIRS[1])
+    b3, _ = _make_batch(db, DIRS[2])
+    overrides = {
+        b1: _state_with({"describe": {"state": "running", "done": 1, "eligible": 2},
+                         "stacking": {"state": "waiting", "waiting_on": "clip", "done": 0}}),
+        b2: _state_with({"describe": {"state": "needs_queue", "done": 0, "eligible": 2, "failed": 1},
+                         "stacking": {"state": "waiting", "waiting_on": "clip", "done": 0}}),
+        b3: _state_with({"stacking": {"state": "waiting", "waiting_on": "faces", "done": 0}}),
+    }
+    with _patch_state(overrides), _no_advance():
+        res = _run(db)
+    names = [s["step"] for s in res["steps"]]
+    assert names == [s for s in batch_state.STEP_ORDER if s != "ingest"]
+
+    d = _step(res, "describe")
+    assert d["kind"] == "worker"
+    assert (d["done"], d["eligible"], d["failed"]) == (3, 6, 1)
+    assert d["state"] == "running"          # running beats needs_queue
+    assert d["batches"] == {"running": 1, "needs_queue": 1, "completed": 1}
+    assert d["batches_total"] == 3
+    assert "unit" not in d
+
+    st = _step(res, "stacking")
+    assert st["kind"] == "nas" and st["unit"] == "batches"
+    assert (st["done"], st["eligible"]) == (0, 3)
+    assert st["state"] == "waiting" and st["waiting_on"] == "clip"   # most common
+    assert st["batches"] == {"waiting": 3}
+
+    m = _step(res, "match_faces")
+    assert m["state"] == "completed" and (m["done"], m["eligible"]) == (3, 3)
+    assert m["waiting_on"] is None
+    c = _step(res, "clip")
+    assert c["state"] == "completed" and (c["done"], c["eligible"]) == (6, 6)
+    # the settled entry is not written for the unready batches
+    assert str(b1) not in res["settled"]
+
+
+def test_step_state_precedence(db):
+    b1, _ = _make_batch(db, DIRS[0])
+    b2, _ = _make_batch(db, DIRS[1])
+
+    def agg(s1, s2):
+        with _patch_state({b1: _state_with({"faces": {"state": s1}}),
+                           b2: _state_with({"faces": {"state": s2}})}), _no_advance():
+            return _step(_run(db), "faces")["state"]
+    assert agg("blocked", "waiting") == "waiting"
+    assert agg("waiting", "needs_queue") == "needs_queue"
+    assert agg("needs_queue", "queued") == "queued"
+    assert agg("queued", "running") == "running"
+    assert agg("blocked", "completed") == "blocked"
+    assert agg("completed", "completed") == "completed"
+
+
+def test_settled_batch_stores_compact_steps_and_skip_adds_them(db):
+    b1, _ = _make_batch(db, DIRS[0])
+    b2, _ = _make_batch(db, DIRS[1])
+    with _patch_state({b1: _state_with({"faces": {"done": 5, "eligible": 7, "failed": 0}}),
+                       b2: _state_with({"stacking": {"state": "blocked", "done": 0}})}), \
+            _no_advance():
+        first = _run(db)
+        assert first["settled"][str(b1)]["steps"]["faces"] == [5, 7, 0]
+        assert "ingest" not in first["settled"][str(b1)]["steps"]
+        res = _run(db)
+    assert res["settled_skipped"] == 1
+    f = _step(res, "faces")
+    assert (f["done"], f["eligible"]) == (7, 9)        # 5 (stored) + 2 (b2)
+    assert f["batches"]["completed"] == 2
+    st = _step(res, "stacking")
+    assert st["state"] == "blocked" and (st["done"], st["eligible"]) == (1, 2)
+    assert st["failed"] == 1
+
+
+def test_legacy_settled_entry_without_steps_counts_completed_zero(db):
+    b1, _ = _make_batch(db, DIRS[0])
+    b2, _ = _make_batch(db, DIRS[1])
+    with _patch_state({b1: _ready_state}):
+        _run(db)
+    status = ingest_batches.read_catchup_status(db)
+    status["settled"][str(b1)].pop("steps", None)   # as 001812f wrote it
+    ingest_batches.write_catchup_status(db, {k: v for k, v in status.items()
+                                             if k != "checked_at"})
+    with _patch_state({b2: _state_with({"clip": {"state": "running", "done": 1}})}), \
+            _no_advance():
+        res = _run(db)
+    assert res["settled_skipped"] == 1
+    c = _step(res, "clip")
+    assert (c["done"], c["eligible"]) == (1, 2)       # the legacy entry adds zeros
+    assert c["batches"] == {"completed": 1, "running": 1} and c["batches_total"] == 2
+    assert _step(res, "stacking")["done"] == 2        # ...but counts as completed
+
+
+def test_blocked_batches_list_directories_and_steps(db):
+    b1, _ = _make_batch(db, DIRS[0])
+    b2, _ = _make_batch(db, DIRS[1])
+    with _patch_state({b1: _state_with({"describe": {"state": "blocked", "failed": 2},
+                                        "stacking": {"state": "blocked"}}),
+                       b2: _state_with({"clip": {"state": "running"}})}), _no_advance():
+        res = _run(db)
+    assert res["blocked_batches"] == [
+        {"batch_id": b1, "directory": DIRS[0], "steps": ["describe", "stacking"]}]
+    status = ingest_batches.read_catchup_status(db)
+    assert status["blocked_batches"] == res["blocked_batches"]
+    assert len(status["steps"]) == len(batch_state.STEP_ORDER) - 1
+
+
+def test_no_candidates_no_steps(db):
+    res = _run(db)
+    assert res["steps"] == [] and res["blocked_batches"] == []

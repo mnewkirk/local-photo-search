@@ -151,6 +151,7 @@ def _empty_body() -> dict:
             "needs_fleet": 0, "waiting": 0, "advanced": 0, "blocked": 0,
             "errors": 0, "failed_out": 0, "passes_needed": [],
             "error_batches": [], "settled": {}, "failures": {},
+            "steps": [], "blocked_batches": [],
             "partial": False, "duration_s": 0.0}
 
 
@@ -229,6 +230,9 @@ def _loop(db, *, db_path, apply, body, run, scope_ids, on_line, runners, now,
     needed: set[str] = set()
     checked_at = now.strftime(_TS)
     skipped = None
+    # One compact {step: (state, done, eligible, failed, waiting_on)} per
+    # batch that contributes to the card's aggregated diagram.
+    contrib: list[dict] = []
 
     for cand in candidates:
         if ingest.sweep_lock_held(db_path):
@@ -243,6 +247,7 @@ def _loop(db, *, db_path, apply, body, run, scope_ids, on_line, runners, now,
                 and _age_s(now, prior.get("checked_at")) < CATCHUP_FULL_RECHECK_SECONDS):
             body["settled_skipped"] += 1
             body["ready"] += 1        # settled means ready: the card reads "N of M ready"
+            contrib.append(_settled_contribution(prior))
             continue
         settled.pop(key, None)
 
@@ -257,7 +262,7 @@ def _loop(db, *, db_path, apply, body, run, scope_ids, on_line, runners, now,
         try:
             _one_batch(db, cand, apply=apply, runners=runners, body=body,
                        needed=needed, settled=settled, failures=failures,
-                       checked_at=checked_at, on_line=on_line)
+                       checked_at=checked_at, on_line=on_line, contrib=contrib)
         except Exception as exc:  # noqa: BLE001 — one batch never stops the loop
             _record_error(body, failures, cand, str(exc), on_line)
 
@@ -265,6 +270,7 @@ def _loop(db, *, db_path, apply, body, run, scope_ids, on_line, runners, now,
             ingest_batches.heartbeat_catchup_run(db, run["run_id"])
 
     body["passes_needed"] = [p for p in batch_state.WORKER_PASSES if p in needed]
+    body["steps"] = aggregate_steps(contrib, body["candidates"])
     # A yielded run saw only part of the candidates: its passes_needed is a
     # lower bound, so a click must not trust it (GET /catchup status_stale).
     body["partial"] = skipped == SKIP_YIELD
@@ -304,12 +310,24 @@ def _record_error(body, failures, cand, error: str, on_line) -> None:
 
 
 def _one_batch(db, cand, *, apply, runners, body, needed, settled, failures,
-               checked_at, on_line) -> None:
+               checked_at, on_line, contrib=None) -> None:
     batch_id, key = cand["id"], str(cand["id"])
     state = batch_state.batch_state(db, batch_id)
     body["checked"] += 1
 
     rows = state["steps"]
+    compact = {r["step"]: (r.get("state"), int(r.get("done") or 0),
+                           int(r.get("eligible") or 0), int(r.get("failed") or 0),
+                           r.get("waiting_on"))
+               for r in rows if r["step"] in _DIAGRAM_STEPS}
+    if contrib is not None:
+        contrib.append(compact)
+    blocked_steps = [r["step"] for r in rows
+                     if r["step"] in _DIAGRAM_STEPS and r.get("state") == "blocked"]
+    if blocked_steps:
+        body["blocked_batches"].append({"batch_id": batch_id,
+                                        "directory": cand["directory"],
+                                        "steps": blocked_steps})
     needed.update(batch_state.fleet_launch_passes(state))
     worker = [r for r in rows if r["step"] in batch_state.WORKER_PASSES]
     if any(r["state"] == "needs_queue" for r in worker):
@@ -325,7 +343,10 @@ def _one_batch(db, cand, *, apply, runners, body, needed, settled, failures,
         body["ready"] += 1
     if state["ready"] and state["next_action"] is None:
         settled[key] = {"photo_count": cand["photo_count"],
-                        "updated_at": cand["updated_at"], "checked_at": checked_at}
+                        "updated_at": cand["updated_at"], "checked_at": checked_at,
+                        # Compact per-step counts, so a later skip of this
+                        # settled batch still adds to the card's diagram.
+                        "steps": {k: [v[1], v[2], v[3]] for k, v in compact.items()}}
         failures.pop(key, None)
         return
 
@@ -344,6 +365,77 @@ def _one_batch(db, cand, *, apply, runners, body, needed, settled, failures,
         _record_error(body, failures, cand, res["error"], on_line)
     else:
         failures.pop(key, None)
+
+
+# ---------------------------------------------------------------------------
+# the card's aggregated step diagram
+# ---------------------------------------------------------------------------
+
+# Every step but `ingest` (a batch exists, so its sweep is over or reported
+# on the sweep banner): what the Catch-up card's diagram draws.
+_DIAGRAM_STEPS = tuple(s for s in batch_state.STEP_ORDER if s != "ingest")
+
+# Not the per-batch precedence: across many batches the card leads with what
+# is moving, then what still needs a click, then what waits, and reads
+# `blocked` only when nothing else is left unfinished.
+_AGG_PRECEDENCE = ("running", "queued", "needs_queue", "waiting", "blocked")
+
+
+def _settled_contribution(prior: dict) -> dict:
+    """A settled (ready) batch counts as completed on every step, with the
+    counts stored when it settled. An entry written before ``steps`` existed
+    (``001812f``) counts as completed with zeros until its next recheck."""
+    stored = prior.get("steps") or {}
+    out = {}
+    for step in _DIAGRAM_STEPS:
+        done, eligible, failed = (list(stored.get(step) or []) + [0, 0, 0])[:3]
+        out[step] = ("completed", int(done), int(eligible), int(failed), None)
+    return out
+
+
+def aggregate_steps(contrib: list[dict], candidates: int) -> list[dict]:
+    """One row per ``_DIAGRAM_STEPS`` step, totalled across every batch in
+    ``contrib``. Worker steps sum photo counts; NAS steps count batches
+    (``unit: "batches"``, ``eligible`` = candidate batches). Empty when no
+    batch contributed."""
+    from collections import Counter
+    if not contrib:
+        return []
+    out = []
+    for step in _DIAGRAM_STEPS:
+        is_worker = step in batch_state.WORKER_PASSES
+        states: Counter = Counter()
+        waiting_on: Counter = Counter()
+        done = eligible = failed = 0
+        for batch in contrib:
+            st, d, el, f, wo = batch.get(step) or ("completed", 0, 0, 0, None)
+            states[st] += 1
+            if st == "waiting" and wo:
+                waiting_on[wo] += 1
+            if is_worker:
+                done, eligible, failed = done + d, eligible + el, failed + f
+            else:
+                done += st == "completed"
+                failed += st == "blocked"
+        if not is_worker:
+            eligible = max(candidates, len(contrib))
+        if set(states) == {"completed"}:
+            agg = "completed"
+        else:
+            agg = next((s for s in _AGG_PRECEDENCE if states.get(s)),
+                       next(s for s in states if s != "completed"))
+        row = {"step": step, "kind": "worker" if is_worker else "nas",
+               "state": agg, "done": done, "eligible": eligible, "failed": failed,
+               "waiting_on": (waiting_on.most_common(1)[0][0]
+                              if agg == "waiting" and waiting_on else None),
+               "batches": dict(states), "batches_total": len(contrib),
+               # The shape the page's Node reads for a single batch's step.
+               "total": eligible, "remaining": max(0, eligible - done),
+               "detail": None, "warning": None, "warning_detail": None}
+        if not is_worker:
+            row["unit"] = "batches"
+        out.append(row)
+    return out
 
 
 def summary_line(res: dict, apply: bool) -> str:

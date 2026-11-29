@@ -635,3 +635,107 @@ def test_request_intent_rules():
     assert infer_intent("GET", "/api/batches/catchup", "") == "Load the catch-up summary"
     assert infer_intent("POST", "/api/batches/catchup/run", "") == "Record a catch-up fleet run"
     assert infer_intent("POST", "/api/batches/catchup/end", "") == "End the catch-up fleet run"
+
+
+# =========================================================================
+# GET /api/batches/catchup — aggregated steps pass through
+# GET /api/batches/catchup/live — the card's live worker overlay
+# =========================================================================
+
+def test_catchup_get_passes_steps_and_blocked_batches_through(client, db):
+    _make_batch(db)
+    steps = [{"step": "clip", "state": "running"}]
+    blocked = [{"batch_id": 1, "directory": _DIR, "steps": ["describe"]}]
+    ingest_batches.write_catchup_status(
+        db, {"settled": {"1": {"steps": {}}}, "failures": {}, "steps": steps,
+             "blocked_batches": blocked})
+    status = client.get("/api/batches/catchup").json()["status"]
+    assert status["steps"] == steps and status["blocked_batches"] == blocked
+    assert "settled" not in status and "failures" not in status
+
+
+class TestCatchupLive:
+    def test_not_live_without_a_run(self, client, db, monkeypatch):
+        _make_batch(db)
+        monkeypatch.setattr(batch_api, "_live_counts",
+                            lambda *a, **k: pytest.fail("counted with no run"))
+        assert client.get("/api/batches/catchup/live").json() == {"live": False}
+
+    def test_scoped_counts_with_a_run(self, client, db):
+        _, ids = _make_batch(db, count=3)
+        _make_batch(db, "2090/2090-01-02_OTHER", count=2)
+        # an unrelated photo outside every batch must not be counted
+        db.add_photo(filepath="2090/loose/x.jpg", filename="x.jpg")
+        db.conn.execute(
+            "INSERT INTO worker_claims (batch_id, worker_id, pass_type, photo_ids, expires_at) "
+            "VALUES ('b', 'w', 'faces', ?, datetime('now', '+1 hour'))", (f"[{ids[0]}]",))
+        db.conn.commit()
+        ingest_batches.start_catchup_run(db, ["faces", "quality"], "test")
+        data = client.get("/api/batches/catchup/live").json()
+        assert data["live"] is True and data["computed_at"]
+        assert set(data["passes"]) == {"faces", "quality"}
+        faces = data["passes"]["faces"]
+        assert faces["total"] == 5
+        from photosearch import worker_api
+        scope = ingest_batches.catchup_photo_ids(db)
+        assert len(scope) == 5
+        assert faces["remaining"] == worker_api._count_scoped(db, "faces", scope) == 5
+        assert faces["running"] is True
+        assert data["passes"]["quality"]["running"] is False
+
+    def test_memo_hit_within_ttl(self, client, db, monkeypatch):
+        _make_batch(db)
+        ingest_batches.start_catchup_run(db, ["clip"], "test")
+        calls = []
+        real = batch_api._live_counts
+
+        def counting(*a, **k):
+            calls.append(1)
+            return real(*a, **k)
+        monkeypatch.setattr(batch_api, "_live_counts", counting)
+        first = client.get("/api/batches/catchup/live").json()
+        second = client.get("/api/batches/catchup/live").json()
+        assert len(calls) == 1 and first == second
+        assert batch_api._LIVE_TTL_SECONDS == 45
+
+    def test_lock_held_returns_computing_without_counting(self, client, db, monkeypatch):
+        _make_batch(db)
+        ingest_batches.start_catchup_run(db, ["clip"], "test")
+        monkeypatch.setattr(batch_api, "_live_counts",
+                            lambda *a, **k: pytest.fail("waited on the lock"))
+        assert batch_api._lock.acquire(blocking=False)
+        try:
+            assert client.get("/api/batches/catchup/live").json() == {"computing": True}
+        finally:
+            batch_api._lock.release()
+
+    def test_lock_held_serves_stale_memo(self, client, db, monkeypatch):
+        _make_batch(db)
+        ingest_batches.start_catchup_run(db, ["clip"], "test")
+        first = client.get("/api/batches/catchup/live").json()
+        monkeypatch.setattr(batch_api, "_LIVE_TTL_SECONDS", -1)
+        assert batch_api._lock.acquire(blocking=False)
+        try:
+            stale = client.get("/api/batches/catchup/live").json()
+        finally:
+            batch_api._lock.release()
+        assert stale["stale"] is True and stale["passes"] == first["passes"]
+
+    def test_proxied_in_replica_mode(self, client, db, monkeypatch):
+        monkeypatch.setenv("PHOTOSEARCH_NAS_URL", "http://nas.example")
+        calls = []
+
+        def fake(method, path, *, params=None, json_body=None):
+            calls.append((method, path))
+            return {"proxied": True}
+        monkeypatch.setattr(batch_api, "_proxy", fake)
+        monkeypatch.setattr(batch_api, "_live_counts",
+                            lambda *a, **k: pytest.fail("computed locally"))
+        assert client.get("/api/batches/catchup/live").json() == {"proxied": True}
+        assert calls == [("GET", "/api/batches/catchup/live")]
+
+
+def test_request_intent_live_rule():
+    from photosearch.request_intent import infer_intent
+    assert (infer_intent("GET", "/api/batches/catchup/live", "")
+            == "Load live catch-up worker progress")
