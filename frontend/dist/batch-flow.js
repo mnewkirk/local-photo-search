@@ -225,10 +225,13 @@
    * as-is. State, in the batch card's order:
    *   running (a live claim) > completed (done == total) >
    *   blocked (stuck && failed > 0) >
-   *   gated (eligible < total): the cron's state, never completed -> waiting >
-   *   the cron's state, never completed -> needs_queue.
+   *   the cron's state, except a stale completed / blocked / running (which
+   *   the live counts decide) reads waiting when gated (eligible < total),
+   *   else needs_queue.
    * Returns new objects (no mutation).
    */
+  var LIVE_DECIDED = { completed: true, blocked: true, running: true };
+
   function applyLiveOverlay(steps, live) {
     var list = steps || [];
     if (!live || live.live !== true || !live.passes) return list;
@@ -245,12 +248,52 @@
       if (p.running) state = 'running';
       else if (done === total) state = 'completed';
       else if (stuck && failed > 0) state = 'blocked';
-      else if (eligible < total) state = s.state === 'completed' ? 'waiting' : s.state;
-      else state = s.state === 'completed' ? 'needs_queue' : s.state;
+      // completed / blocked / running are decided by the live counts above;
+      // a cron state saying one of them here is stale.
+      else if (LIVE_DECIDED[s.state]) state = eligible < total ? 'waiting' : 'needs_queue';
+      else state = s.state;
       return Object.assign({}, s, {
         state: state, done: done, eligible: eligible, failed: failed,
         total: total, remaining: remaining,
       });
+    });
+  }
+
+  /**
+   * The Catch-up card's worker boxes from the live overlay ALONE — for the
+   * gap before the first cron run that stores `steps`. Worker passes only,
+   * in WORKER_PASSES order, through applyLiveOverlay's rules; with no cron
+   * state to keep, a gated pass (eligible < total) starts from `waiting`
+   * and every other from `needs_queue`. [] without live passes.
+   */
+  function liveOnlySteps(live) {
+    if (!live || live.live !== true || !live.passes) return [];
+    var base = WORKER_PASSES.filter(function (name) {
+      return !!live.passes[name];
+    }).map(function (name) {
+      var p = live.passes[name];
+      return { step: name, kind: 'worker',
+        state: (p.eligible || 0) < (p.total || 0) ? 'waiting' : 'needs_queue',
+        waiting_on: null, detail: null, warning: null, warning_detail: null };
+    });
+    return applyLiveOverlay(base, live);
+  }
+
+  /**
+   * While a catch-up run is live its fleet drains `run.passes` in order, so
+   * a worker pass in `runPasses` that reads `needs_queue` is owned by the
+   * fleet: it reads `queued` (the batch card's "an open job for this step").
+   * `waiting` / `blocked`, passes outside `runPasses` and NAS steps are left
+   * alone. Returns new objects (no mutation).
+   */
+  function markFleetQueued(steps, runPasses) {
+    var list = steps || [];
+    var owned = runPasses || [];
+    if (!owned.length) return list;
+    return list.map(function (s) {
+      if (!s || s.state !== 'needs_queue' || WORKER_PASSES.indexOf(s.step) === -1
+          || owned.indexOf(s.step) === -1) return s;
+      return Object.assign({}, s, { state: 'queued' });
     });
   }
 
@@ -650,6 +693,8 @@
     sweepLine: sweepLine,
     stepCaption: stepCaption,
     applyLiveOverlay: applyLiveOverlay,
+    liveOnlySteps: liveOnlySteps,
+    markFleetQueued: markFleetQueued,
     stepLabel: stepLabel,
     dayOf: dayOf,
     fmt: fmt,

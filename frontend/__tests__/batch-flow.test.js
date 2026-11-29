@@ -940,3 +940,77 @@ describe('applyLiveOverlay', () => {
     expect(input).toEqual(steps());
   });
 });
+
+// =========================================================================
+// Catch-up card: live boxes before the first run; fleet passes read queued
+// =========================================================================
+
+describe('liveOnlySteps', () => {
+  const p = (o) => Object.assign({ total: 10, eligible: 10, remaining: 10,
+    failed: 0, done: 0, stuck: false, running: false }, o);
+
+  test('nothing without a live overlay', () => {
+    expect(BF.liveOnlySteps(null)).toEqual([]);
+    expect(BF.liveOnlySteps({ live: false })).toEqual([]);
+    expect(BF.liveOnlySteps({ computing: true })).toEqual([]);
+    expect(BF.liveOnlySteps({ live: true, passes: {} })).toEqual([]);
+  });
+
+  test('worker steps only, in WORKER_PASSES order, with the overlay rules', () => {
+    const out = BF.liveOnlySteps({ live: true, passes: {
+      keywords: p({ total: 10, eligible: 4, remaining: 4 }),
+      clip: p({ done: 10, remaining: 0 }),
+      faces: p({ running: true, done: 3, remaining: 7 }),
+      quality: p({ done: 9, failed: 1, remaining: 0, stuck: true }),
+      aesthetics: p({}),
+      bogus: p({}),
+    } });
+    expect(out.map((s) => s.step)).toEqual(['clip', 'faces', 'quality', 'aesthetics', 'keywords']);
+    expect(out.map((s) => s.state)).toEqual(['completed', 'running', 'blocked', 'needs_queue', 'waiting']);
+    expect(out[1]).toMatchObject({ kind: 'worker', done: 3, eligible: 10, remaining: 7 });
+    // and it lays out like any step list
+    expect(BF.layout(out).length).toBeGreaterThan(0);
+  });
+});
+
+describe('markFleetQueued', () => {
+  const steps = () => [
+    step('clip', 'needs_queue'),
+    step('faces', 'waiting', { waiting_on: 'clip' }),
+    step('quality', 'blocked', { failed: 1 }),
+    step('aesthetics', 'needs_queue'),
+    step('stacking', 'needs_queue', { unit: 'batches' }),
+  ];
+
+  test('a needs_queue pass the live fleet owns reads queued', () => {
+    const out = BF.markFleetQueued(steps(), ['clip', 'faces', 'quality', 'stacking']);
+    expect(out.map((s) => s.state)).toEqual(
+      ['queued', 'waiting', 'blocked', 'needs_queue', 'needs_queue']);
+  });
+
+  test('no run passes, no change, no mutation', () => {
+    const input = steps();
+    expect(BF.markFleetQueued(input, null)).toEqual(steps());
+    BF.markFleetQueued(input, ['clip']);
+    expect(input).toEqual(steps());
+  });
+});
+
+describe('applyLiveOverlay: cron states the live counts decide', () => {
+  const p = (o) => Object.assign({ total: 10, eligible: 10, remaining: 10,
+    failed: 0, done: 0, stuck: false, running: false }, o);
+  test('a stale blocked or running cron state gives way', () => {
+    const cron = [step('faces', 'blocked', { failed: 4 }), step('clip', 'running'),
+      step('keywords', 'blocked', { failed: 1 })];
+    const out = BF.applyLiveOverlay(cron, { live: true, passes: {
+      faces: p({}), clip: p({}), keywords: p({ eligible: 4, remaining: 4 }) } });
+    expect(out.map((s) => s.state)).toEqual(['needs_queue', 'needs_queue', 'waiting']);
+    expect(out[0].failed).toBe(0);
+  });
+  test('queued / waiting / needs_queue cron states are kept', () => {
+    const cron = [step('faces', 'queued'), step('describe', 'waiting', { waiting_on: 'clip' })];
+    const out = BF.applyLiveOverlay(cron, { live: true, passes: {
+      faces: p({}), describe: p({}) } });
+    expect(out.map((s) => s.state)).toEqual(['queued', 'waiting']);
+  });
+});

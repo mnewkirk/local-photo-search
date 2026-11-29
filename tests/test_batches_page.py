@@ -90,3 +90,10 @@ def test_catchup_live_overlay_polls_with_ps_poll(client):
     assert "PS.poll(loadCatchupLive, 60000)" in html
     assert "return fetch('/api/batches/catchup/live'" in html
     assert "onSelectBatch: select" in html
+
+
+def test_catchup_card_draws_live_boxes_and_fleet_queued(client):
+    card = _catchup_card_src(_page(client))
+    assert "BF.liveOnlySteps(" in card
+    assert "NAS steps appear after the next catch-up check." in card
+    assert "BF.markFleetQueued(" in card and "d.run.passes" in card

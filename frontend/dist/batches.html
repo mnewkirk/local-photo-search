@@ -747,7 +747,16 @@
       }
       // The cron's per-step totals, with the live worker counts laid over the
       // worker passes while a catch-up run is live.
-      var steps = BF.applyLiveOverlay((st && st.steps) || [], live ? props.live : null);
+      var liveData = live ? props.live : null;
+      var cronSteps = (st && st.steps) || [];
+      // Before the first cron run that stores `steps` (just after a deploy),
+      // draw the worker boxes from the live overlay alone.
+      var liveOnly = !cronSteps.length;
+      var steps = liveOnly ? BF.liveOnlySteps(liveData)
+        : BF.applyLiveOverlay(cronSteps, liveData);
+      // The live fleet drains run.passes in order: a pass it has not reached
+      // yet is queued for it, not "needs to be queued".
+      if (live) steps = BF.markFleetQueued(steps, d.run.passes || []);
       var blocked = (st && st.blocked_batches) || [];
       var lastRun = st ? [
         st.errors ? st.errors + ' errors' : null,
@@ -776,7 +785,9 @@
           // A blocked worker node's "Show blocked" opens the blocked-batches
           // list: the per-photo panel is scoped to one batch.
           e(Flow, { steps: steps, onInspect: function () { setOpenBlocked(true); } }),
-          e(Legend, null)) : null,
+          e(Legend, null),
+          liveOnly ? e('div', { className: 'muted' },
+            'NAS steps appear after the next catch-up check.') : null) : null,
         st ? e('div', { className: 'muted' },
           'Last NAS check ' + agoText(st.checked_at)
           + ' · next check in ~' + minsToNextCheck() + ' min'
