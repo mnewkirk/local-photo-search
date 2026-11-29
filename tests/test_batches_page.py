@@ -52,3 +52,11 @@ def test_catchup_card_polls_with_ps_poll_not_setinterval(client):
     html = _page(client)
     assert "PS.poll(loadCatchup, 30000)" in html
     assert "setInterval(" not in html
+
+
+def test_catchup_poll_and_launch_errors_are_separate(client):
+    html = _page(client)
+    assert "setPollErr(null)" in html  # a good poll clears the poll error
+    assert "setLaunchErr(null)" in html  # a launch clears the launch error
+    assert "setCatchupErr" not in html
+    assert html.count("// Page\n") == 1

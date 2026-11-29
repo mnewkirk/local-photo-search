@@ -691,9 +691,6 @@
     }
 
     // ---------------------------------------------------------------------
-    // Page
-    // ---------------------------------------------------------------------
-    // ---------------------------------------------------------------------
     // Catch-up card — one button that advances every unfinished batch. The
     // status line comes from the server's twice-hourly check; `run` is live
     // while a catch-up owns the fleet (per-batch Launch fleet is then 409).
@@ -723,8 +720,8 @@
       var st = d && d.status;
       var candidates = d ? (d.candidates || 0) : 0;
       var live = !!(d && d.run);
-      var disabled = props.busy || live || candidates === 0;
-      var label = live ? 'Catch-up running'
+      var disabled = props.busy || !d || live || candidates === 0;
+      var label = !d ? 'Catch up' : live ? 'Catch-up running'
         : candidates === 0 ? 'Nothing to catch up' : 'Catch up';
       var line2;
       if (!d) {
@@ -765,6 +762,9 @@
         props.err ? e('div', { className: 'error' }, props.err) : null);
     }
 
+    // ---------------------------------------------------------------------
+    // Page
+    // ---------------------------------------------------------------------
     function Page() {
       var _l = useState(null);          var list = _l[0];       var setList = _l[1];
       var _s = useState(null);          var sel = _s[0];        var setSel = _s[1];
@@ -794,7 +794,8 @@
       var selRef = useRef(null);
 
       var _cu = useState(null);         var catchup = _cu[0];   var setCatchup = _cu[1];
-      var _cue = useState(null);        var catchupErr = _cue[0]; var setCatchupErr = _cue[1];
+      var _pe = useState(null);         var pollErr = _pe[0];   var setPollErr = _pe[1];
+      var _le = useState(null);         var launchErr = _le[0]; var setLaunchErr = _le[1];
       var _cub = useState(false);       var catchupBusy = _cub[0]; var setCatchupBusy = _cub[1];
 
       // Returns its fetch chain so PS.poll waits for it before re-arming.
@@ -802,19 +803,19 @@
         var opts = signal ? { signal: signal } : undefined;
         return fetch('/api/batches/catchup', opts)
           .then(jsonOrThrow)
-          .then(function (d) { setCatchup(d); })
+          .then(function (d) { setCatchup(d); setPollErr(null); })
           .catch(function (ex) {
             if (ex && ex.name === 'AbortError') return;
-            setCatchupErr(errText(ex));
+            setPollErr(errText(ex));
           });
       }
       useEffect(function () { return PS.poll(loadCatchup, 30000); }, []);
 
       function launchCatchup() {
         setCatchupBusy(true);
-        setCatchupErr(null);
+        setLaunchErr(null);
         postJSON('/api/admin/batch-catchup', { count: workerCount })
-          .catch(function (ex) { setCatchupErr(errText(ex)); })
+          .catch(function (ex) { setLaunchErr(errText(ex)); })
           .then(function () { return loadCatchup(); })
           .then(function () { setCatchupBusy(false); });
       }
@@ -1012,7 +1013,7 @@
               'Workers',
               e('select', {
                 value: workerCount,
-                disabled: running,
+                disabled: running || !!(catchup && catchup.run),
                 onChange: function (ev) { setWorkerCount(parseInt(ev.target.value, 10)); },
               }, [1, 2, 3, 4, 5, 6, 7, 8].map(function (n) {
                 return e('option', { key: n, value: n }, n);
@@ -1057,7 +1058,7 @@
             + 'and whether each step is running, queued, waiting or needs launching.'),
           e(SweepBanner, { sweep: list && list.sweep }),
           e(CatchupCard, {
-            data: catchup, err: catchupErr, busy: catchupBusy,
+            data: catchup, err: launchErr || pollErr, busy: catchupBusy,
             workerCount: workerCount, onWorkerCount: setWorkerCount,
             onLaunch: launchCatchup,
           }),
