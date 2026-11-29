@@ -433,3 +433,43 @@ def test_cli_apply_and_skipped(db, monkeypatch):
     res = CliRunner().invoke(_cli(), ["batch-catchup", "--db", db.db_path, "--apply"])
     assert res.exit_code == 0, res.output
     assert "Catch-up skipped: ingest sweep running" in res.output
+
+
+def test_not_drained_while_a_batch_is_failed_out(db):
+    b1, _ = _make_batch(db, DIRS[0])
+    b2, _ = _make_batch(db, DIRS[1])
+    runners = _fake_runners([], fail_on=lambda b, s: b == b2)
+    with _patch_state({b1: _ready_state}):
+        for _ in range(ingest_batches.CATCHUP_MAX_FAILURES):
+            _run(db, runners=runners)
+        run = ingest_batches.start_catchup_run(db, ["clip"], "test")
+        real = batch_catchup.batch_state.fleet_launch_passes
+        with patch.object(batch_catchup.batch_state, "fleet_launch_passes",
+                          lambda st: [] if st["batch"]["id"] == b1 else real(st)):
+            res = _run(db, runners=runners)
+    assert res["failed_out"] == 1 and res["passes_needed"] == []
+    assert ingest_batches.live_catchup_run(db)["run_id"] == run["run_id"]
+
+
+def test_heartbeats_between_batches(db):
+    _, ids = _make_batch(db, DIRS[0])
+    _make_batch(db, DIRS[1])
+    run = ingest_batches.start_catchup_run(db, ["clip"], "test")
+    _claim(db, ids[:1])
+    beats = []
+    real = ingest_batches.heartbeat_catchup_run
+
+    def counting(db_, run_id):
+        beats.append(run_id)
+        real(db_, run_id)
+    with patch.object(batch_catchup.ingest_batches, "heartbeat_catchup_run", counting):
+        _run(db, runners=_fake_runners([]))
+    assert beats == [run["run_id"]] * 3      # pre-loop + one per batch
+
+
+def test_get_catchup_run(db):
+    assert ingest_batches.get_catchup_run(db, "nope") is None
+    run = ingest_batches.start_catchup_run(db, ["clip"], "test")
+    ingest_batches.end_catchup_run(db, run["run_id"], "drained")
+    got = ingest_batches.get_catchup_run(db, run["run_id"])
+    assert got["end_reason"] == "drained" and got["passes"] == ["clip"]

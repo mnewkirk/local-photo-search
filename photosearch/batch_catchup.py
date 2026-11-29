@@ -36,9 +36,11 @@ from . import batch_advance, batch_state, ingest, ingest_batches, sharpness_back
 from .ingest_batches import (
     CATCHUP_FULL_RECHECK_SECONDS,
     CATCHUP_MAX_FAILURES,
-    _TS_FORMAT,
-    _parse_ts,
 )
+
+# SQLite's datetime('now') format (UTC, no fractional seconds) — the one
+# every catch-up timestamp is stamped and compared in.
+_TS = "%Y-%m-%d %H:%M:%S"
 
 try:
     import fcntl
@@ -218,7 +220,7 @@ def _loop(db, *, db_path, apply, body, run, scope_ids, on_line, runners, now,
     body["settled"], body["failures"] = settled, failures
 
     needed: set[str] = set()
-    checked_at = now.strftime(_TS_FORMAT)
+    checked_at = now.strftime(_TS)
     skipped = None
 
     for cand in candidates:
@@ -256,12 +258,13 @@ def _loop(db, *, db_path, apply, body, run, scope_ids, on_line, runners, now,
 
     body["passes_needed"] = [p for p in batch_state.WORKER_PASSES if p in needed]
 
+    # A failed-out batch was never re-derived, so its pending passes are not
+    # in `needed`: it must hold the marker open too.
     if (apply and run is not None and skipped is None and not needed
+            and body["failed_out"] == 0
             and not ingest_batches.any_live_claims(db, ingest_batches.catchup_photo_ids(db))):
         ingest_batches.end_catchup_run(db, run["run_id"], "drained")
-        row = db.conn.execute("SELECT * FROM batch_catchup_runs WHERE run_id = ?",
-                              (run["run_id"],)).fetchone()
-        run = ingest_batches._run_dict(row) if row else run
+        run = ingest_batches.get_catchup_run(db, run["run_id"]) or run
 
     result = out(skipped, run)
     if apply:
@@ -274,7 +277,7 @@ def _age_s(now: datetime, ts: Optional[str]) -> float:
     if not ts:
         return float("inf")
     try:
-        return (now - _parse_ts(ts)).total_seconds()
+        return (now - datetime.strptime(ts, _TS)).total_seconds()
     except ValueError:
         return float("inf")
 

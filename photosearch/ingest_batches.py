@@ -490,16 +490,21 @@ def end_catchup_run(db, run_id: str, reason: str) -> None:
     db.conn.commit()
 
 
+def get_catchup_run(db, run_id: str) -> Optional[dict]:
+    """One run marker by id, live or ended; None if there is no such run."""
+    row = db.conn.execute(
+        "SELECT * FROM batch_catchup_runs WHERE run_id = ?", (run_id,)
+    ).fetchone()
+    return _run_dict(row) if row else None
+
+
 def end_live_catchup_run(db, reason: str) -> Optional[dict]:
     """End the live run (if any) and return its row as ended."""
     live = live_catchup_run(db)
     if live is None:
         return None
     end_catchup_run(db, live["run_id"], reason)
-    row = db.conn.execute(
-        "SELECT * FROM batch_catchup_runs WHERE run_id = ?", (live["run_id"],)
-    ).fetchone()
-    return _run_dict(row)
+    return get_catchup_run(db, live["run_id"])
 
 
 def write_catchup_status(db, body: dict) -> None:
