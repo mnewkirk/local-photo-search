@@ -278,48 +278,57 @@
         });
       }
 
+      // The run keeps its own list (`work`) and pushes copies into state. Reading
+      // the list back through state/a ref after the last await is wrong: React
+      // has not re-rendered yet, so every file still read 'uploading' and the
+      // page silently skipped filing (the 2026-11-29 lost-upload bug).
       function upload() {
         cancelRef.current = false;
         setErr(null);
         setPhase('uploading');
-        var list = itemsRef.current;
+        var work = itemsRef.current.slice();
+        function set(i, fields) {
+          work[i] = Object.assign({}, work[i], fields);
+          setItems(work.slice());
+        }
         var idx = 0;
         function next() {
           if (cancelRef.current) return Promise.resolve();
-          while (idx < list.length && list[idx].state !== 'queued' && list[idx].state !== 'error') idx++;
-          if (idx >= list.length) return Promise.resolve();
+          while (idx < work.length && work[idx].state !== 'queued' && work[idx].state !== 'error') idx++;
+          if (idx >= work.length) return Promise.resolve();
           var i = idx++;
-          patch(i, { state: 'uploading', progress: 0, note: '' });
-          return uploadOne(list[i], source, function (p) { patch(i, { progress: p }); }, xhrRef)
+          set(i, { state: 'uploading', progress: 0, note: '' });
+          return uploadOne(work[i], source, function (p) { set(i, { progress: p }); }, xhrRef)
             .then(function (res) {
-              patch(i, { state: 'saved', progress: 1, result: res,
-                         note: res.duplicate ? 'already in _incoming' : '' });
+              var notes = [];
+              if (res.duplicate) notes.push('already in _incoming');
+              if (res.has_date === false) notes.push('no capture date in the file');
+              set(i, { state: 'saved', progress: 1, result: res, note: notes.join('; '),
+                       undated: res.has_date === false });
             })
             .catch(function (ex) {
-              patch(i, { state: cancelRef.current ? 'queued' : 'error', note: ex.message });
+              set(i, { state: cancelRef.current ? 'queued' : 'error', note: ex.message });
             })
             .then(next);
         }
         return next().then(function () {
           if (cancelRef.current) { setPhase('idle'); return; }
-          var saved = itemsRef.current.filter(function (it) { return it.state === 'saved'; });
+          var saved = work.filter(function (it) { return it.state === 'saved'; });
           if (!saved.length) { setPhase('idle'); return; }
           // Before the sweep: a hash that already has a row was in the library
           // already — the sweep will park it in .processed, not re-add it.
           return resolveItems(saved).then(function (rows) {
             var known = {};
             rows.forEach(function (r) { if (r.status === 'indexed') known[r.sha256] = r; });
-            setItems(function (prev) {
-              return prev.map(function (it) {
-                return it.state === 'saved' && known[it.result.sha256]
-                  ? Object.assign({}, it, { state: 'known', note: 'already in the library',
-                                            existing: known[it.result.sha256] })
-                  : it;
-              });
+            work = work.map(function (it) {
+              var k = it.state === 'saved' && known[it.result.sha256];
+              return k ? Object.assign({}, it, { state: 'known', note: 'already in the library',
+                                                 resolved: k }) : it;
             });
+            setItems(work.slice());
           }).catch(function () { /* labelling only */ }).then(function () {
             setPhase('uploaded');
-            if (autoIngest) return ingest();
+            if (autoIngest) return ingest(work);
           });
         });
       }
@@ -330,7 +339,34 @@
         if (abortRef.current) abortRef.current.abort();
       }
 
-      function ingest() {
+      // Look up every uploaded file again: where it was filed, its photo id and
+      // batch. Also works when the sweep ran elsewhere (the 4 AM cron, the
+      // Maint page's Ingest button).
+      function refresh(list) {
+        var work = (list || itemsRef.current).slice();
+        var up = work.filter(function (it) { return it.result && it.result.sha256; });
+        if (!up.length) return Promise.resolve([]);
+        return resolveItems(up).then(function (rows) {
+          var bySha = {};
+          rows.forEach(function (r) { bySha[r.sha256] = r; });
+          work = work.map(function (it) {
+            var r = it.result && bySha[it.result.sha256];
+            if (!r) return it;
+            // A file that was already in the library keeps its 'known' row.
+            if (it.state === 'known') return it;
+            return Object.assign({}, it, { resolved: r });
+          });
+          setItems(work);
+          var out = work.filter(function (it) { return it.resolved; }).map(function (it) {
+            return Object.assign({}, it.resolved, it.state === 'known' ? { status: 'known' } : {});
+          });
+          setResolved(out);
+          setPhase('done');
+          return out;
+        });
+      }
+
+      function ingest(list) {
         setErr(null);
         setPhase('ingesting');
         setLog([]);
@@ -344,15 +380,7 @@
           if (term.data && term.data.returncode) {
             setLog(function (prev) { return prev.concat(['(exit ' + term.data.returncode + ')']); });
           }
-          var fresh = itemsRef.current.filter(function (it) { return it.state === 'saved'; });
-          var known = itemsRef.current.filter(function (it) { return it.state === 'known'; })
-            .map(function (it) { return Object.assign({}, it.existing, { status: 'known' }); });
-          return (fresh.length ? resolveItems(fresh) : Promise.resolve([])).then(function (rows) {
-            return rows.concat(known);
-          });
-        }).then(function (rows) {
-          setResolved(rows);
-          setPhase('done');
+          return refresh(list);
         }).catch(function (ex) {
           abortRef.current = null;
           setErr(ex.name === 'AbortError' ? 'Stopped watching the sweep (it keeps running on the server).' : ex.message);
@@ -390,9 +418,23 @@
           return e('div', null, 'Uploading ' + Math.round(it.progress * 100) + '%',
             e('div', { className: 'bar' }, e('div', { style: { width: (it.progress * 100) + '%' } })));
         }
+        var r = it.resolved;
+        if (r && r.photo_id) {
+          // The photo's own page (search page modal): description, faces,
+          // tags and scores fill in there as the pipeline runs.
+          return e('span', null,
+            e('a', { href: '/?photo=' + r.photo_id, target: '_blank', rel: 'noopener' },
+              'Photo #' + r.photo_id + ' \u2192'),
+            r.batch_id != null
+              ? e('span', null, ' · ', e('a', { href: '/batches?batch=' + r.batch_id }, 'batch ' + r.batch_id))
+              : null,
+            it.note ? e('span', { className: it.undated || it.state === 'known' ? 'warn' : 'muted' },
+                        ' — ' + it.note) : null);
+        }
         var label = { queued: 'Waiting', saved: 'Uploaded', known: 'Uploaded',
                       error: 'Failed', skipped: 'Skipped' }[it.state] || it.state;
-        var cls = { saved: 'ok', known: 'warn', error: 'err', skipped: 'warn' }[it.state] || 'muted';
+        if (r && r.status === 'pending') label = 'Uploaded, not filed yet';
+        var cls = { saved: it.undated ? 'warn' : 'ok', known: 'warn', error: 'err', skipped: 'warn' }[it.state] || 'muted';
         return e('span', { className: cls }, label + (it.note ? ' — ' + it.note : ''));
       }
 
@@ -443,10 +485,10 @@
                 ? e('button', { type: 'button', onClick: cancel }, phase === 'uploading' ? 'Cancel upload' : 'Stop watching')
                 : null,
               phase === 'uploaded' && savedCount && !autoIngest
-                ? e('button', { type: 'button', className: 'primary', onClick: ingest }, 'File into library')
+                ? e('button', { type: 'button', className: 'primary', onClick: function () { ingest(); } }, 'File into library')
                 : null,
               phase === 'uploaded' && savedCount && autoIngest && err
-                ? e('button', { type: 'button', onClick: ingest }, 'Retry filing')
+                ? e('button', { type: 'button', onClick: function () { ingest(); } }, 'Retry filing')
                 : null,
               e('button', { type: 'button', className: 'primary', disabled: busy || !queued || (sources && !sources.available),
                             onClick: upload },
@@ -459,9 +501,14 @@
           items.length ? e('div', { className: 'card' },
             e('div', { className: 'row', style: { justifyContent: 'space-between', marginBottom: 6 } },
               e('h2', { style: { margin: 0 } }, items.length + ' file' + (items.length === 1 ? '' : 's') + ' · ' + fmtBytes(totalBytes)),
-              !busy ? e('button', { type: 'button', onClick: function () {
-                setItems([]); setResolved(null); setLog([]); setPhase('idle'); setErr(null);
-              } }, 'Clear') : null),
+              !busy ? e('div', { className: 'row' },
+                savedCount ? e('button', { type: 'button',
+                  title: 'Look up each uploaded file again — also finds ones filed by the nightly sweep or the Maint page',
+                  onClick: function () { refresh().catch(function (ex) { setErr(ex.message); }); },
+                }, 'Check where they went') : null,
+                e('button', { type: 'button', onClick: function () {
+                  setItems([]); setResolved(null); setLog([]); setPhase('idle'); setErr(null);
+                } }, 'Clear')) : null),
             e('table', null, e('tbody', null,
               items.map(function (it, i) {
                 return e('tr', { key: i },
@@ -469,6 +516,11 @@
                   e('td', { className: 'size' }, fmtBytes(it.file.size)),
                   e('td', { className: 'status' }, statusCell(it)));
               })))) : null,
+
+          items.some(function (it) { return it.undated; }) ? e('div', { className: 'card warn', style: { fontSize: 13 } },
+            'Some files carry no capture date (typical of photos saved from Messages, WhatsApp or a screenshot). ',
+            'They are filed under the day the file was saved, sort last in date order and are missed by date filters. ',
+            'Use the photo links to check them.') : null,
 
           (phase === 'ingesting' || log.length) ? e('div', { className: 'card' },
             e('h2', null, phase === 'ingesting' ? 'Filing into the library…' : 'Ingest log'),

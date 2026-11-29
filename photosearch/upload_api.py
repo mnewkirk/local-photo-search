@@ -190,11 +190,17 @@ async def upload_file(request: Request,
     finally:
         tmp.unlink(missing_ok=True)
 
+    # An EXIF-less file (saved from Messages, a screenshot) is filed by its
+    # mtime and gets no date_taken: it sorts last and misses date filters, so
+    # the page warns about it up front.
+    from .exif import extract_exif
+    date_taken = (await run_in_threadpool(extract_exif, str(final))).get("date_taken")
     rel = final.relative_to(incoming_root()).as_posix()
     logger.info("UPLOAD  %s -> _incoming/%s (%d bytes%s)", name, rel, size,
                 ", duplicate" if duplicate else "")
     return {"filename": name, "saved_as": rel, "bytes": size,
-            "sha256": digest, "duplicate": duplicate}
+            "sha256": digest, "duplicate": duplicate,
+            "date_taken": date_taken, "has_date": bool(date_taken)}
 
 
 async def _forward_file(request: Request, name: str, source: str, mtime: Optional[float]):

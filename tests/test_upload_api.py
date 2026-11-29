@@ -52,6 +52,7 @@ def test_upload_auto_lands_in_unknown_camera_with_hash(env):
     dest = env["incoming"] / "unknown-camera" / "IMG_1.JPG"
     assert body["saved_as"] == "unknown-camera/IMG_1.JPG"
     assert body["sha256"] == hashlib.sha256(data).hexdigest()
+    assert body["has_date"] is False and body["date_taken"] is None   # no EXIF
     assert dest.read_bytes() == data
     assert int(dest.stat().st_mtime) == 1700000000
     # No temp file left behind for the sweep to trip over.
@@ -197,3 +198,14 @@ def test_request_intent_rules():
         "Upload a.jpg into _incoming/matt"
     assert infer_intent("POST", "/api/upload/ingest", "") == "Run the ingest sweep over uploaded files"
     assert infer_intent("POST", "/api/upload/resolve", "") == "Look up where uploaded files were filed"
+
+
+def test_upload_reports_the_exif_date(env):
+    import io
+    from PIL import Image
+    ex = Image.Exif()
+    ex.get_ifd(0x8769)[0x9003] = "2026:07:20 10:11:12"
+    buf = io.BytesIO()
+    Image.new("RGB", (8, 8)).save(buf, "JPEG", exif=ex.tobytes())
+    body = _post(env["client"], "dated.jpg", buf.getvalue()).json()
+    assert body["has_date"] is True and body["date_taken"].startswith("2026-07-20")
