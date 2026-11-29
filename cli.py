@@ -2911,13 +2911,24 @@ def batch_advance_cmd(db, batch_id, apply):
         click.echo(f"  [{ev.get('step')}] {ev.get('status')}"
                    + (f": {extra}" if extra else ""))
 
-    with PhotoDB(db) as pdb:
-        try:
-            res = advance_nas_steps(pdb, batch_id, apply=apply, on_progress=on_prog)
-        except ValueError as e:
-            raise click.ClickException(str(e))
-        except KeyboardInterrupt:
-            click.echo("Aborted."); return
+    from contextlib import nullcontext
+    from photosearch.batch_catchup import CatchupLockHeld, catchup_lock
+
+    try:
+        # --apply takes the catch-up lock so a manual advance never races the
+        # 30-minute `batch-catchup --apply` cron on one batch.
+        with (catchup_lock(db) if apply else nullcontext()):
+            with PhotoDB(db) as pdb:
+                try:
+                    res = advance_nas_steps(pdb, batch_id, apply=apply,
+                                            on_progress=on_prog)
+                except ValueError as e:
+                    raise click.ClickException(str(e))
+                except KeyboardInterrupt:
+                    click.echo("Aborted."); return
+    except CatchupLockHeld:
+        raise click.ClickException(
+            "a catch-up advance is running — try again in a few minutes")
 
     planned = [s["step"] for s in res["steps"] if s["status"] == "would_run"]
     if apply:
@@ -2934,6 +2945,39 @@ def batch_advance_cmd(db, batch_id, apply):
                    + "; ".join(f"{s['step']} ({s['reason']})" for s in deferred))
     if res["error"]:
         raise click.ClickException(res["error"])
+
+
+@cli.command("batch-catchup")
+@click.option("--db", default="photo_index.db", envvar="PHOTOSEARCH_DB",
+              help="Path to the SQLite database file.")
+@click.option("--apply", is_flag=True, default=False,
+              help="Run the steps and record the status. Default: dry-run "
+                   "(opens the DB read-only, writes nothing, takes no lock).")
+def batch_catchup_cmd(db, apply):
+    """Advance every unfinished ingest batch's NAS steps in one loop.
+
+    The 30-minute NAS cron runs `batch-catchup --apply` while one catch-up
+    worker fleet drains every unfinished batch: as passes finish, each
+    batch's now-runnable NAS steps run (via `batch-advance`'s own code path).
+    Yields to an ingest sweep, skips settled batches, and gives up on a batch
+    after repeated failures until it grows. Run this on the NAS.
+    """
+    from photosearch.batch_catchup import run_catchup, summary_line
+
+    if apply:
+        with PhotoDB(db) as pdb:
+            res = run_catchup(pdb, db_path=db, apply=True, on_line=click.echo)
+    else:
+        from photosearch.batch_catchup import open_readonly
+        try:
+            ro = open_readonly(db)
+        except FileNotFoundError:
+            raise click.ClickException(f"no database at {db}")
+        try:
+            res = run_catchup(ro, db_path=db, apply=False, on_line=click.echo)
+        finally:
+            ro.conn.close()
+    click.echo(summary_line(res, apply))
 
 
 # ---------------------------------------------------------------------------

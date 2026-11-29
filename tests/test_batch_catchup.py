@@ -1,0 +1,435 @@
+"""Tests for photosearch/batch_catchup.py — the looping advance the 30-minute
+NAS cron runs (`batch-catchup --apply`).
+
+What is pinned here is what would quietly do the wrong work: a dry run that
+writes, a second concurrent run, stacking reached any other way than through
+`advance_nas_steps`, a failing batch that stops the loop or retries forever,
+and a heartbeat that an early return skips.
+
+The shared `db` fixture is pre-seeded under `2026/`, so batches here live
+under `2090/`.
+"""
+
+import json
+import sqlite3
+from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
+
+import pytest
+from click.testing import CliRunner
+
+from photosearch import batch_catchup, batch_state, ingest, ingest_batches, sharpness_backfill
+from photosearch.batch_catchup import open_readonly
+from photosearch.db import set_photo_filepath
+
+DIRS = ["2090/2090-03-01_A", "2090/2090-03-02_B", "2090/2090-03-03_C"]
+
+
+@pytest.fixture(autouse=True)
+def _no_renice(monkeypatch):
+    """`lower_priority` renices the calling process — never the test runner."""
+    monkeypatch.setattr(sharpness_backfill, "lower_priority", lambda: {})
+
+
+@pytest.fixture(autouse=True)
+def _no_sweep(monkeypatch):
+    monkeypatch.setattr(ingest, "sweep_lock_held", lambda db_path: False)
+
+
+@pytest.fixture(autouse=True)
+def _no_nas_url(monkeypatch):
+    monkeypatch.delenv("PHOTOSEARCH_NAS_URL", raising=False)
+
+
+def _make_batch(db, directory, count=2):
+    ids = [db.add_photo(filepath=f"{directory}/img{i:03d}.jpg",
+                        filename=f"img{i:03d}.jpg",
+                        date_taken="2090-03-01T10:00:00")
+           for i in range(count)]
+    return ingest_batches.register_batch(db, directory), ids
+
+
+def _grow(db, directory, n=0):
+    db.add_photo(filepath=f"{directory}/late{n:03d}.jpg", filename=f"late{n:03d}.jpg",
+                 date_taken="2090-03-01T11:00:00")
+    ingest_batches.register_batch(db, directory)
+
+
+def _finish_faces(db, ids):
+    for pid in ids:
+        db.add_face(pid, (10, 60, 60, 10), [0.0] * 512)
+    db.conn.commit()
+
+
+def _fake_runners(calls, fail_on=None, after=None):
+    def make(step):
+        def run(db, ctx):
+            calls.append((ctx["batch_id"], step))
+            if after:
+                after(ctx["batch_id"], step)
+            if fail_on is not None and fail_on(ctx["batch_id"], step):
+                raise RuntimeError(f"{step} exploded")
+            return {"step": step}
+        return run
+    return {s: make(s) for s in batch_state.NAS_STEPS}
+
+
+def _ready_state(db, batch_id):
+    batch = ingest_batches.get_batch(db, batch_id)
+    return {"batch": batch, "sweep": None, "ready": True, "next_action": None,
+            "steps": [{"step": s, "state": "completed"} for s in batch_state.STEP_ORDER]}
+
+
+def _patch_state(overrides, counter=None):
+    """Patch the batch_state batch_catchup calls: `overrides[id](db, id)`
+    replaces the real one for those ids; `counter[id]` counts calls."""
+    real = batch_state.batch_state
+
+    def fake(db, batch_id):
+        if counter is not None:
+            counter[batch_id] = counter.get(batch_id, 0) + 1
+        if batch_id in overrides:
+            return overrides[batch_id](db, batch_id)
+        return real(db, batch_id)
+    return patch.object(batch_catchup.batch_state, "batch_state", fake)
+
+
+def _run(db, apply=True, **kw):
+    return batch_catchup.run_catchup(db, db_path=db.db_path, apply=apply, **kw)
+
+
+def _claim(db, photo_ids):
+    db.conn.execute(
+        "INSERT INTO worker_claims (batch_id, worker_id, pass_type, photo_ids, expires_at) "
+        "VALUES ('b', 'w', 'clip', ?, datetime('now', '+1 hour'))",
+        (json.dumps(photo_ids),))
+    db.conn.commit()
+
+
+def _age_heartbeat(db, run_id, seconds=2701):
+    db.conn.execute(
+        "UPDATE batch_catchup_runs SET heartbeat_at = datetime('now', ?) WHERE run_id = ?",
+        (f"-{seconds} seconds", run_id))
+    db.conn.commit()
+
+
+def _heartbeat(db, run_id):
+    return db.conn.execute(
+        "SELECT heartbeat_at FROM batch_catchup_runs WHERE run_id = ?",
+        (run_id,)).fetchone()[0]
+
+
+def _job_rows(db):
+    return db.conn.execute("SELECT COUNT(*) FROM ingest_batch_jobs").fetchone()[0]
+
+
+# =========================================================================
+
+
+def test_dry_run_writes_nothing_and_takes_no_lock(db):
+    _make_batch(db, DIRS[0])
+    calls = []
+    ro = open_readonly(db.db_path)
+    with batch_catchup.catchup_lock(db.db_path):
+        res = batch_catchup.run_catchup(ro, db_path=db.db_path, apply=False,
+                                        runners=_fake_runners(calls))
+    assert res["skipped"] is None
+    assert res["candidates"] == 1 and res["checked"] == 1
+    assert calls == []
+    assert res["advanced"] == 1          # dry run counts what WOULD run
+    assert ingest_batches.read_catchup_status(db) is None
+    assert _job_rows(db) == 0
+    with pytest.raises(sqlite3.OperationalError):
+        ro.conn.execute("INSERT INTO batch_catchup_status (id, checked_at, body) "
+                        "VALUES (1, 'x', '{}')")
+
+
+def test_advances_every_unsettled_batch(db):
+    b1, ids1 = _make_batch(db, DIRS[0])
+    b2, ids2 = _make_batch(db, DIRS[1])
+    _finish_faces(db, ids1)
+    assert batch_state.batch_state(db, b1)["next_action"] == "launch_fleet"
+    calls = []
+    res = _run(db, runners=_fake_runners(calls))
+    ran = {(b, s) for b, s in calls}
+    assert (b1, "stacking") in ran and (b1, "match_faces") in ran
+    assert (b2, "stacking") in ran and (b2, "match_faces") not in ran
+    assert res["advanced"] == 2 and res["needs_fleet"] == 2
+    status = ingest_batches.read_catchup_status(db)
+    assert status["advanced"] == 2 and status["checked_at"]
+
+
+def test_ready_batch_not_advanced(db):
+    b1, _ = _make_batch(db, DIRS[0])
+    calls = []
+    with _patch_state({b1: _ready_state}):
+        res = _run(db, runners=_fake_runners(calls))
+    assert calls == []
+    assert res["ready"] == 1 and res["advanced"] == 0
+    assert str(b1) in res["settled"]
+
+
+def test_continues_past_a_failing_batch(db):
+    b1, _ = _make_batch(db, DIRS[0])
+    b2, _ = _make_batch(db, DIRS[1])
+    calls = []
+    res = _run(db, runners=_fake_runners(calls, fail_on=lambda b, s: b == b1))
+    assert (b2, "stacking") in calls
+    assert res["errors"] == 1 and res["advanced"] == 1
+    [eb] = res["error_batches"]
+    assert eb["batch_id"] == b1 and eb["directory"] == DIRS[0]
+    assert "exploded" in eb["error"] and eb["consecutive"] == 1
+    assert res["failures"] == {str(b1): {"count": 1, "photo_count": 2}}
+
+
+def test_raising_advance_is_an_error_not_a_crash(db):
+    b1, _ = _make_batch(db, DIRS[0])
+    b2, _ = _make_batch(db, DIRS[1])
+    real = batch_catchup.batch_advance.advance_nas_steps
+
+    def adv(db_, batch_id, **kw):
+        if batch_id == b1:
+            raise RuntimeError("boom")
+        return real(db_, batch_id, **kw)
+    calls = []
+    with patch.object(batch_catchup.batch_advance, "advance_nas_steps", adv):
+        res = _run(db, runners=_fake_runners(calls))
+    assert res["errors"] == 1 and (b2, "stacking") in calls
+
+
+def test_failure_cap(db):
+    b1, _ = _make_batch(db, DIRS[0])
+    calls = []
+    runners = _fake_runners(calls, fail_on=lambda b, s: True)
+    for n in range(1, 4):
+        res = _run(db, runners=runners)
+        assert res["errors"] == 1
+        assert res["failures"][str(b1)]["count"] == n
+    assert len(calls) == 3
+    res = _run(db, runners=runners)
+    assert res["failed_out"] == 1 and res["errors"] == 0
+    assert len(calls) == 3
+    _grow(db, DIRS[0])
+    res = _run(db, runners=runners)
+    assert len(calls) == 4
+    assert res["failed_out"] == 0 and res["failures"][str(b1)]["count"] == 1
+
+
+def test_success_clears_failures(db):
+    b1, _ = _make_batch(db, DIRS[0])
+    fail = {"on": True}
+    calls = []
+    runners = _fake_runners(calls, fail_on=lambda b, s: fail["on"])
+    _run(db, runners=runners)
+    fail["on"] = False
+    res = _run(db, runners=runners)
+    assert res["failures"] == {} and res["errors"] == 0
+
+
+def test_settled_batch_skipped_until_changed(db):
+    b1, _ = _make_batch(db, DIRS[0])
+    counter = {}
+    with _patch_state({b1: _ready_state}, counter):
+        _run(db)
+        assert counter[b1] == 1
+        res = _run(db)
+        assert res["settled_skipped"] == 1 and counter[b1] == 1
+        # register_batch growth -> rechecked
+        _grow(db, DIRS[0])
+        res = _run(db)
+        assert res["settled_skipped"] == 0 and counter[b1] == 2
+        _run(db)
+        assert counter[b1] == 2
+        # checked_at older than CATCHUP_FULL_RECHECK_SECONDS -> rechecked
+        later = (datetime.now(timezone.utc).replace(tzinfo=None)
+                 + timedelta(seconds=ingest_batches.CATCHUP_FULL_RECHECK_SECONDS + 60))
+        _run(db, now=later)
+        assert counter[b1] == 3
+        _run(db)
+        assert counter[b1] == 3
+        # a live marker -> rechecked
+        ingest_batches.start_catchup_run(db, ["clip"], "test")
+        _run(db)
+        assert counter[b1] == 4
+
+
+def test_passes_needed_is_union_in_order(db):
+    b1, _ = _make_batch(db, DIRS[0])
+    b2, _ = _make_batch(db, DIRS[1])
+
+    def state_with(*needs):
+        def f(db_, batch_id):
+            st = _ready_state(db_, batch_id)
+            st["ready"], st["next_action"] = False, "launch_fleet"
+            for row in st["steps"]:
+                if row["step"] in needs:
+                    row["state"] = "needs_queue"
+            return st
+        return f
+    calls = []
+    with _patch_state({b1: state_with("keywords"), b2: state_with("clip", "keywords")}):
+        res = _run(db, runners=_fake_runners(calls))
+    assert res["passes_needed"] == ["clip", "keywords"]
+    assert res["needs_fleet"] == 2
+
+
+def test_refuses_while_sweep_lock_held(db, monkeypatch):
+    _make_batch(db, DIRS[0])
+    monkeypatch.setattr(ingest, "sweep_lock_held", lambda p: True)
+    calls = []
+    res = _run(db, runners=_fake_runners(calls))
+    assert res["skipped"] == "ingest sweep running"
+    assert calls == [] and ingest_batches.read_catchup_status(db) is None
+
+
+def test_yields_mid_loop(db, monkeypatch):
+    b1, _ = _make_batch(db, DIRS[0])
+    _make_batch(db, DIRS[1])
+    held = {"v": False}
+    monkeypatch.setattr(ingest, "sweep_lock_held", lambda p: held["v"])
+    calls = []
+
+    def after(b, s):
+        held["v"] = True
+    res = _run(db, runners=_fake_runners(calls, after=after))
+    assert res["skipped"] == "yielded to ingest"
+    assert {b for b, _ in calls} == {b1}
+    status = ingest_batches.read_catchup_status(db)
+    assert status["checked"] == 1 and status["advanced"] == 1
+
+
+def test_second_concurrent_apply_is_skipped(db):
+    _make_batch(db, DIRS[0])
+    calls = []
+    with batch_catchup.catchup_lock(db.db_path):
+        res = _run(db, runners=_fake_runners(calls))
+    assert res["skipped"] == "another batch-catchup is running"
+    assert calls == []
+
+
+def test_lock_is_released_after_a_run(db):
+    _make_batch(db, DIRS[0])
+    _run(db, runners=_fake_runners([]))
+    with batch_catchup.catchup_lock(db.db_path):
+        pass
+    assert batch_catchup.catchup_lock_path(db.db_path).name == ".batch-catchup.lock"
+
+
+def test_heartbeat_happens_before_sweep_skip(db, monkeypatch):
+    _, ids = _make_batch(db, DIRS[0])
+    run = ingest_batches.start_catchup_run(db, ["clip"], "test")
+    _age_heartbeat(db, run["run_id"])
+    before = _heartbeat(db, run["run_id"])
+    _claim(db, ids[:1])
+    monkeypatch.setattr(ingest, "sweep_lock_held", lambda p: True)
+    res = _run(db)
+    assert res["skipped"] == "ingest sweep running"
+    assert _heartbeat(db, run["run_id"]) > before
+
+
+def test_heartbeat_happens_before_lock_skip(db):
+    _, ids = _make_batch(db, DIRS[0])
+    run = ingest_batches.start_catchup_run(db, ["clip"], "test")
+    _age_heartbeat(db, run["run_id"])
+    before = _heartbeat(db, run["run_id"])
+    _claim(db, ids[:1])
+    with batch_catchup.catchup_lock(db.db_path):
+        res = _run(db)
+    assert res["skipped"] == "another batch-catchup is running"
+    assert _heartbeat(db, run["run_id"]) > before
+
+
+def test_ends_run_when_drained(db):
+    b1, _ = _make_batch(db, DIRS[0])
+    run = ingest_batches.start_catchup_run(db, ["clip"], "test")
+    with _patch_state({b1: _ready_state}):
+        res = _run(db)
+    assert res["passes_needed"] == []
+    row = db.conn.execute("SELECT ended_at, end_reason FROM batch_catchup_runs "
+                          "WHERE run_id = ?", (run["run_id"],)).fetchone()
+    assert row["ended_at"] and row["end_reason"] == "drained"
+
+
+def test_not_drained_while_passes_needed(db):
+    _make_batch(db, DIRS[0])
+    run = ingest_batches.start_catchup_run(db, ["clip"], "test")
+    res = _run(db, runners=_fake_runners([]))
+    assert res["passes_needed"]
+    assert ingest_batches.live_catchup_run(db)["run_id"] == run["run_id"]
+
+
+def test_not_drained_when_yielded(db, monkeypatch):
+    b1, _ = _make_batch(db, DIRS[0])
+    b2, _ = _make_batch(db, DIRS[1])
+    ingest_batches.start_catchup_run(db, ["clip"], "test")
+    probes = {"n": 0}
+
+    def probe(p):
+        probes["n"] += 1
+        return probes["n"] > 2      # entry probe + first batch, then yield
+    monkeypatch.setattr(ingest, "sweep_lock_held", probe)
+    with _patch_state({b1: _ready_state, b2: _ready_state}):
+        res = _run(db)
+    assert res["skipped"] == "yielded to ingest"
+    assert ingest_batches.live_catchup_run(db) is not None
+
+
+def test_never_unscoped_stacking(db):
+    _make_batch(db, DIRS[0])
+    b2, ids2 = _make_batch(db, DIRS[1])
+    # empty b2 out: its photos move to another folder
+    for pid in ids2:
+        set_photo_filepath(db.conn, pid, f"2090/2090-04-01_moved/{pid}.jpg")
+    db.conn.commit()
+    seen = []
+
+    def fake_run_stacking(db_, **kw):
+        seen.append(kw)
+        return []
+    from photosearch import stacking
+    with patch.object(stacking, "run_stacking", fake_run_stacking):
+        _run(db)
+    assert seen, "stacking should have run for the non-empty batch"
+    for kw in seen:
+        assert kw.get("photo_ids")
+        assert not kw.get("clear") and kw.get("directory") is None
+
+
+# =========================================================================
+# CLI
+# =========================================================================
+
+def _cli():
+    from cli import cli
+    return cli
+
+
+def test_batch_advance_respects_catchup_lock(db):
+    b1, _ = _make_batch(db, DIRS[0])
+    runner = CliRunner()
+    with batch_catchup.catchup_lock(db.db_path):
+        res = runner.invoke(_cli(), ["batch-advance", "--db", db.db_path,
+                                     "--batch", str(b1), "--apply"])
+        assert res.exit_code != 0
+        assert "a catch-up advance is running" in res.output
+        dry = runner.invoke(_cli(), ["batch-advance", "--db", db.db_path,
+                                     "--batch", str(b1)])
+        assert dry.exit_code == 0, dry.output
+    assert _job_rows(db) == 0
+
+
+def test_cli_output(db):
+    _make_batch(db, DIRS[0])
+    res = CliRunner().invoke(_cli(), ["batch-catchup", "--db", db.db_path])
+    assert res.exit_code == 0, res.output
+    assert any(line.startswith("Catch-up dry run:") for line in res.output.splitlines())
+    assert "would run: stacking" in res.output
+    assert ingest_batches.read_catchup_status(db) is None
+
+
+def test_cli_apply_and_skipped(db, monkeypatch):
+    _make_batch(db, DIRS[0])
+    monkeypatch.setattr(ingest, "sweep_lock_held", lambda p: True)
+    res = CliRunner().invoke(_cli(), ["batch-catchup", "--db", db.db_path, "--apply"])
+    assert res.exit_code == 0, res.output
+    assert "Catch-up skipped: ingest sweep running" in res.output
