@@ -34,7 +34,7 @@ except ImportError:  # pragma: no cover - non-POSIX
 
 from .db import PhotoDB
 from .exif import extract_exif
-from .index import file_hash, is_real_image, JPEG_EXTENSIONS, HEIC_EXTENSIONS
+from .index import file_hash, is_real_image, JPEG_EXTENSIONS, HEIC_EXTENSIONS, PNG_EXTENSIONS
 from .ingest_batches import heartbeat_sweep, set_sweep_status, start_sweep
 
 # Minimum spacing between DB heartbeat writes during the move loop, so the
@@ -42,10 +42,11 @@ from .ingest_batches import heartbeat_sweep, set_sweep_status, start_sweep
 _HEARTBEAT_INTERVAL_S = 1.0
 
 # Phones produce JPEG (Android default) and HEIC (iPhone default). These are
-# the types we CLIP-index. Camera SD cards also bring RAW + video — we relocate
+# the types we CLIP-index, plus PNG (screenshots, exports, edits added from
+# the /upload page). Camera SD cards also bring RAW + video — we relocate
 # those into the library too (so every file lands on the NAS) but never index
 # them. See `_iter_source_files` / the photo-vs-companion split in the loop.
-INGEST_EXTENSIONS = JPEG_EXTENSIONS | HEIC_EXTENSIONS
+INGEST_EXTENSIONS = JPEG_EXTENSIONS | HEIC_EXTENSIONS | PNG_EXTENSIONS
 
 # Companion media: moved into the dated library folder but NOT indexed (no DB
 # row, no CLIP). RAW carries EXIF (so it date-routes + co-locates with its

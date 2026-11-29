@@ -805,12 +805,15 @@ def api_full_photo(
         if _nas_url:
             try:
                 data = _fetch_from_nas(photo_id, "full", timeout=120.0)
-                return Response(content=data, media_type="image/jpeg", headers=headers)
+                from .index import still_mime_type
+                return Response(content=data, media_type=still_mime_type(filepath or ""),
+                                headers=headers)
             except Exception as e:
                 raise HTTPException(502, f"NAS full-photo fetch failed: {e}")
         raise HTTPException(404, "Photo file not found on disk")
 
-    return FileResponse(filepath, media_type="image/jpeg", headers=headers)
+    from .index import still_mime_type
+    return FileResponse(filepath, media_type=still_mime_type(filepath), headers=headers)
 
 
 @app.get("/api/photos/{photo_id}/preview")

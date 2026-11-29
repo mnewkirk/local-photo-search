@@ -54,7 +54,7 @@ def extract_exif(filepath: str) -> dict:
         with open(filepath, "rb") as f:
             tags = exifread.process_file(f, details=False)
     except Exception:
-        return result
+        return _png_dims(filepath, result)
 
     # Date
     for date_tag in ("EXIF DateTimeOriginal", "EXIF DateTimeDigitized", "Image DateTime"):
@@ -117,6 +117,27 @@ def extract_exif(filepath: str) -> dict:
     if gps_lon is not None:
         result["gps_lon"] = gps_lon
 
+    return _png_dims(filepath, result)
+
+
+def _png_dims(filepath: str, result: dict) -> dict:
+    """Fill a PNG's missing width/height from its header (no pixel decode).
+
+    PNGs rarely carry EXIF dimensions, and face overlays need the oriented
+    size. An eXIf orientation of 5-8 swaps them, like the EXIF path above.
+    """
+    if result["image_width"] or not filepath.lower().endswith(".png"):
+        return result
+    try:
+        from PIL import Image
+        with Image.open(filepath) as im:
+            w, h = im.size
+            orient = int(im.getexif().get(0x0112, 1) or 1)
+    except Exception:
+        return result
+    if orient in (5, 6, 7, 8):
+        w, h = h, w
+    result["image_width"], result["image_height"] = w, h
     return result
 
 

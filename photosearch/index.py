@@ -23,8 +23,19 @@ from .exif import extract_exif, find_raw_pair
 # CLIP, faces, thumbs) works without branching on format.
 JPEG_EXTENSIONS = {".jpg", ".jpeg"}
 HEIC_EXTENSIONS = {".heic", ".heif"}
+# Screenshots, exports and edits. Every pixel reader converts to RGB, so an
+# alpha channel or a palette never reaches a model or a JPEG encoder.
+PNG_EXTENSIONS = {".png"}
 RAW_EXTENSIONS = {".arw"}
-SUPPORTED_EXTENSIONS = JPEG_EXTENSIONS | HEIC_EXTENSIONS | RAW_EXTENSIONS
+SUPPORTED_EXTENSIONS = JPEG_EXTENSIONS | HEIC_EXTENSIONS | PNG_EXTENSIONS | RAW_EXTENSIONS
+
+_STILL_MIME = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
+               ".heic": "image/heic", ".heif": "image/heif"}
+
+
+def still_mime_type(path: str) -> str:
+    """Content type of a still original, by extension (JPEG when unknown)."""
+    return _STILL_MIME.get(Path(path).suffix.lower(), "image/jpeg")
 
 
 def file_hash(filepath: str, chunk_size: int = 8192) -> str:
@@ -175,10 +186,10 @@ def find_photos(directory: str) -> list[str]:
         produced by some backup/copy tools and waste CLIP + face time.
     """
     photos = []
-    # Directly-indexable formats — JPEG from cameras, HEIC from iPhones.
-    # (ARW / other RAW formats are excluded from direct indexing; they
-    # pair with a JPEG sibling that the indexer picks up instead.)
-    _DIRECT_INDEX_EXTS = JPEG_EXTENSIONS | HEIC_EXTENSIONS
+    # Directly-indexable formats — JPEG from cameras, HEIC from iPhones, PNG
+    # from screenshots/exports. (ARW / other RAW formats are excluded from
+    # direct indexing; they pair with a JPEG sibling the indexer picks up.)
+    _DIRECT_INDEX_EXTS = JPEG_EXTENSIONS | HEIC_EXTENSIONS | PNG_EXTENSIONS
 
     for root, dirs, files in os.walk(directory):
         # Skip excluded subdirectories in-place so os.walk doesn't descend into them

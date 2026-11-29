@@ -600,3 +600,7 @@ Checked against the code while writing `.claude/rules/`; the text above is kept 
 
 - Video is no longer move-only: since schema v35 `ingest.py` gives video a `photos` row (`media_type='video'`), dedups it against the DB and adds its folder to `new_dirs`. It is still never CLIP-indexed. RAW stays move-only.
 - `_EMPTY_OUTPUT_IS_DONE` is Python-only; `batch-flow.js` only mentions it in a comment. `fleet_launch_passes` ↔ `PS.BatchFlow.fleetLaunchPasses` is the real mirror (`tests/test_batch_state.py`).
+
+### PNG is a photo (2026-11-29)
+
+PNG joined `index.SUPPORTED_EXTENSIONS` and `ingest.INGEST_EXTENSIONS` (so `/upload` accepts it too). Every pixel reader already converted to RGB; an RGBA, paletted, grey+alpha and 16-bit PNG each indexed, CLIP-embedded, face-scanned, quality-scored and thumbnailed. `exif._png_dims` fills width/height from the header (PNGs rarely carry EXIF dims). `/full` and the Google upload now send the real content type (`index.still_mime_type`). Owner chose PNG everywhere, knowing the next nightly sweep imports the 210 iPhone `IMG_####.png` (likely screenshots, Feb–Jul 2026) that sat in `_incoming/nicole/`. About 480 PNGs already inside the library tree stay unindexed until someone runs a full `index`/light-index over those folders.

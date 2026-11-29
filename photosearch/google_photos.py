@@ -437,6 +437,7 @@ def _upload_raw_bytes(access_token: str, file_path: str) -> str:
         # Stills only (schema v35): this reads the whole file into RAM and
         # labels it image/jpeg — wrong for a clip of hundreds of MB.
         raise ValueError(f"{filename} is a video; Google Photos upload is stills-only")
+    from .index import still_mime_type
     with open(file_path, "rb") as f:
         data = f.read()
 
@@ -445,7 +446,7 @@ def _upload_raw_bytes(access_token: str, file_path: str) -> str:
         headers={
             "Authorization": f"Bearer {access_token}",
             "Content-type": "application/octet-stream",
-            "X-Goog-Upload-Content-Type": "image/jpeg",
+            "X-Goog-Upload-Content-Type": still_mime_type(file_path),
             "X-Goog-Upload-File-Name": filename,
             "X-Goog-Upload-Protocol": "raw",
         },
