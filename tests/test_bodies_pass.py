@@ -65,7 +65,7 @@ def test_v42_db_migrates_to_v43(tmp_path):
         idx = {r[0] for r in d.conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
         assert "idx_person_boxes_photo" in idx
         assert int(d.conn.execute("SELECT value FROM schema_info WHERE key='version'"
-                                  ).fetchone()[0]) == SCHEMA_VERSION == 43
+                                  ).fetchone()[0]) == SCHEMA_VERSION == 44
 
 
 def _submit(client, results, failures=None):

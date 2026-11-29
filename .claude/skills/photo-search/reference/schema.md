@@ -3,7 +3,7 @@
 Read when you need table/column details or how search uses the v34 indexes.
 
 <!-- moved verbatim from SKILL.md (line 102) on 2026-10-19 -->
-## Database Schema (v42)
+## Database Schema (v44)
 
 > Version note: this section documents the v23 baseline; later migrations added
 > structured location columns (v19 in CLAUDE.md's numbering), `photos.folder`
@@ -17,7 +17,7 @@ Read when you need table/column details or how search uses the v34 indexes.
 > subject shares; v38 `scan_generation`; v39 `video_meta.proxy_*` playback
 > proxies — see "Video" below and CLAUDE.md "## Video"; v40 `photo_audit`, the
 > per-photo change log, `docs/notes/audit.md`; v41 `description_subjects`; v42
-> `persons.gender` / `birth_year` / `birth_year_approx`). `SCHEMA_VERSION` in
+> `persons.gender` / `birth_year` / `birth_year_approx`; v44 `batch_catchup_runs` + `batch_catchup_status`). `SCHEMA_VERSION` in
 > `db.py` is the source of truth — currently **42**. See CLAUDE.md for the
 > aesthetics + folder + ingest-batch + face-exclusion details.
 
@@ -42,6 +42,8 @@ The database file is `photo_index.db` (not `photos.db`). Key tables:
 | ingest_sweeps | One row per ingest-incoming move+index sweep run (v30) |
 | ingest_batches | One row per dated ingest folder — identity + lifecycle, membership derived live (v30) |
 | ingest_batch_jobs | Per-(batch, step) job intent (worker fleet / NAS stage), TTL-gated (v30) |
+| batch_catchup_runs | One marker per "process every unfinished batch" run: heartbeat, end reason, passes JSON. Live = `ended_at IS NULL` AND (heartbeat < 2700 s OR any unexpired `worker_claims`) (v44) |
+| batch_catchup_status | Single row (`id = 1`) caching the last catch-up status check as JSON (v44) |
 | stacking_seen | Which photos incremental stacking has considered, at which date_taken (v32) |
 | photo_audit | Per-photo change log — one row per collection add/remove, face label, tags, location, file move, photo add/delete, with old/new value, source and intent (v40). Append-only, no FKs; written only via `photosearch/audit.py`. See `docs/notes/audit.md` |
 | schema_info | Schema version + photo_root path |

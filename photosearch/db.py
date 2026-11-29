@@ -124,7 +124,7 @@ except ImportError:
 CLIP_DIMENSIONS = 512
 FACE_DIMENSIONS = 512  # InsightFace ArcFace produces 512-dim L2-normalized vectors
 
-SCHEMA_VERSION = 43
+SCHEMA_VERSION = 44
 
 # v34 search indexes, as (name, "<table>(<columns>) [WHERE ...]"). See
 # PhotoDB._create_search_indexes and docs/plans/search-indexes.md.
@@ -1458,6 +1458,23 @@ class PhotoDB:
               closed_at TEXT, PRIMARY KEY (batch_id, step))
         """)
         cur.execute("CREATE INDEX IF NOT EXISTS idx_ingest_batches_created ON ingest_batches(created_at)")
+
+        # Batch catch-up (schema v44) — one run marker per "process every
+        # unfinished batch" launch, and a single-row cache of the last
+        # catch-up status check. See photosearch/ingest_batches.py.
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS batch_catchup_runs (
+              run_id TEXT PRIMARY KEY,
+              started_at TEXT NOT NULL DEFAULT (datetime('now')),
+              heartbeat_at TEXT NOT NULL DEFAULT (datetime('now')),
+              ended_at TEXT, end_reason TEXT,
+              passes TEXT NOT NULL, launched_from TEXT)
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS batch_catchup_status (
+              id INTEGER PRIMARY KEY CHECK (id = 1),
+              checked_at TEXT NOT NULL, body TEXT NOT NULL)
+        """)
 
         # Face/person exclusions (schema v31) — "this face is not THAT person",
         # written whenever the duplicate resolver unmatches the loser of a

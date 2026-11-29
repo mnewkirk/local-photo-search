@@ -29,6 +29,7 @@ state machine (STEP_ORDER, DEPENDS_ON, batch_state()) is Task 3's
 
 from __future__ import annotations
 
+import json
 import uuid
 from datetime import datetime, timezone
 from typing import Optional
@@ -362,3 +363,160 @@ def closed_jobs(db, batch_id: int) -> set[str]:
         (batch_id,),
     ).fetchall()
     return {r["step"] for r in rows}
+
+
+# ---------------------------------------------------------------------------
+# Batch catch-up (schema v44)
+# ---------------------------------------------------------------------------
+
+CATCHUP_STALE_SECONDS = 2700
+CATCHUP_FULL_RECHECK_SECONDS = 86400
+CATCHUP_MAX_FAILURES = 3
+
+
+class CatchupRunning(Exception):
+    """A catch-up run is already live; ``.run`` is its row."""
+
+    def __init__(self, run: dict):
+        super().__init__(f"catch-up run {run.get('run_id')} is already live")
+        self.run = run
+
+
+def catchup_candidates(db) -> list[dict]:
+    """Batches catch-up still owes work to: not dismissed, not reviewed."""
+    rows = db.conn.execute(
+        "SELECT * FROM ingest_batches "
+        "WHERE dismissed_at IS NULL AND ready_at IS NULL "
+        "ORDER BY created_at, id"
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def catchup_photo_ids(db) -> list[int]:
+    """Live membership of every candidate batch, in one query (uses
+    ``idx_photos_folder``). A batch registered later joins automatically."""
+    rows = db.conn.execute(
+        "SELECT id FROM photos WHERE folder IN "
+        "(SELECT directory FROM ingest_batches "
+        " WHERE dismissed_at IS NULL AND ready_at IS NULL)"
+    ).fetchall()
+    return [r[0] for r in rows]
+
+
+def any_live_claims(db, photo_ids: Optional[list[int]] = None) -> bool:
+    """Is any unexpired ``worker_claims`` row live (optionally: covering one
+    of ``photo_ids``)? Same read as ``batch_state._running_passes``."""
+    rows = db.conn.execute(
+        "SELECT photo_ids FROM worker_claims WHERE expires_at > datetime('now')"
+    ).fetchall()
+    if photo_ids is None:
+        return bool(rows)
+    wanted = set(photo_ids)
+    for row in rows:
+        try:
+            claimed = json.loads(row["photo_ids"])
+        except (TypeError, ValueError):
+            continue
+        if wanted.intersection(claimed):
+            return True
+    return False
+
+
+def _run_dict(row) -> dict:
+    run = dict(row)
+    try:
+        run["passes"] = json.loads(run["passes"])
+    except (TypeError, ValueError):
+        run["passes"] = []
+    return run
+
+
+def live_catchup_run(db, now: Optional[datetime] = None) -> Optional[dict]:
+    """The live catch-up run, if any: ``ended_at IS NULL`` AND (heartbeat
+    within ``CATCHUP_STALE_SECONDS`` OR any unexpired worker claim)."""
+    now = now or datetime.now(timezone.utc).replace(tzinfo=None)
+    rows = db.conn.execute(
+        "SELECT * FROM batch_catchup_runs WHERE ended_at IS NULL "
+        "ORDER BY started_at DESC, rowid DESC"
+    ).fetchall()
+    for row in rows:
+        age = (now - _parse_ts(row["heartbeat_at"])).total_seconds()
+        if age <= CATCHUP_STALE_SECONDS or any_live_claims(db):
+            return _run_dict(row)
+    return None
+
+
+def start_catchup_run(db, passes: list[str], launched_from: Optional[str]) -> dict:
+    """Insert a run marker, atomically refusing while one is live."""
+    db.conn.commit()
+    db.conn.execute("BEGIN IMMEDIATE")
+    try:
+        live = live_catchup_run(db)
+        if live is not None:
+            db.conn.rollback()
+            raise CatchupRunning(live)
+        run_id = uuid.uuid4().hex
+        db.conn.execute(
+            "INSERT INTO batch_catchup_runs (run_id, passes, launched_from) "
+            "VALUES (?, ?, ?)",
+            (run_id, json.dumps(list(passes)), launched_from),
+        )
+        db.conn.commit()
+    except BaseException:
+        if db.conn.in_transaction:
+            db.conn.rollback()
+        raise
+    row = db.conn.execute(
+        "SELECT * FROM batch_catchup_runs WHERE run_id = ?", (run_id,)
+    ).fetchone()
+    return _run_dict(row)
+
+
+def heartbeat_catchup_run(db, run_id: str) -> None:
+    db.conn.execute(
+        "UPDATE batch_catchup_runs SET heartbeat_at = datetime('now') "
+        "WHERE run_id = ?",
+        (run_id,),
+    )
+    db.conn.commit()
+
+
+def end_catchup_run(db, run_id: str, reason: str) -> None:
+    db.conn.execute(
+        "UPDATE batch_catchup_runs SET ended_at = datetime('now'), end_reason = ? "
+        "WHERE run_id = ? AND ended_at IS NULL",
+        (reason, run_id),
+    )
+    db.conn.commit()
+
+
+def end_live_catchup_run(db, reason: str) -> Optional[dict]:
+    """End the live run (if any) and return its row as ended."""
+    live = live_catchup_run(db)
+    if live is None:
+        return None
+    end_catchup_run(db, live["run_id"], reason)
+    row = db.conn.execute(
+        "SELECT * FROM batch_catchup_runs WHERE run_id = ?", (live["run_id"],)
+    ).fetchone()
+    return _run_dict(row)
+
+
+def write_catchup_status(db, body: dict) -> None:
+    db.conn.execute(
+        "INSERT INTO batch_catchup_status (id, checked_at, body) "
+        "VALUES (1, datetime('now'), ?) "
+        "ON CONFLICT(id) DO UPDATE SET checked_at = excluded.checked_at, "
+        "  body = excluded.body",
+        (json.dumps(body),),
+    )
+    db.conn.commit()
+
+
+def read_catchup_status(db) -> Optional[dict]:
+    row = db.conn.execute(
+        "SELECT checked_at, body FROM batch_catchup_status WHERE id = 1"
+    ).fetchone()
+    if row is None:
+        return None
+    return {"checked_at": row["checked_at"], **json.loads(row["body"])}
