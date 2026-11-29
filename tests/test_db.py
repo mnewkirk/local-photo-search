@@ -1505,3 +1505,26 @@ def test_v37_db_migrates_to_v38_scan_generation(tmp_path):
         version = db.conn.execute(
             "SELECT value FROM schema_info WHERE key = 'version'").fetchone()["value"]
         assert int(version) == SCHEMA_VERSION == 44
+
+
+def test_v43_db_migrates_to_v44_catchup_tables(tmp_path):
+    """v44 adds the batch catch-up run marker and status row tables."""
+    import sqlite3
+    from photosearch.db import PhotoDB, SCHEMA_VERSION
+
+    path = str(tmp_path / "v43.db")
+    with PhotoDB(path):
+        pass
+    conn = sqlite3.connect(path)
+    conn.execute("DROP TABLE batch_catchup_runs")
+    conn.execute("DROP TABLE batch_catchup_status")
+    conn.execute("UPDATE schema_info SET value = '43' WHERE key = 'version'")
+    conn.commit()
+    conn.close()
+    with PhotoDB(path) as db:
+        tables = {r[0] for r in db.conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'")}
+        assert {"batch_catchup_runs", "batch_catchup_status"} <= tables
+        version = db.conn.execute(
+            "SELECT value FROM schema_info WHERE key = 'version'").fetchone()["value"]
+        assert int(version) == SCHEMA_VERSION == 44

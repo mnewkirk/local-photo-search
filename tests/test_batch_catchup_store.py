@@ -185,3 +185,25 @@ def test_schema_version_is_44(tmp_db_path):
     db = PhotoDB(tmp_db_path)
     assert int(db.conn.execute(
         "SELECT value FROM schema_info WHERE key='version'").fetchone()[0]) == 44
+
+
+def test_status_checked_at_cannot_be_overwritten_by_body(store):
+    db, _, _ = store
+    write_catchup_status(db, {"checked_at": "bogus", "n": 1})
+    got = read_catchup_status(db)
+    assert got["checked_at"] != "bogus" and got["n"] == 1
+
+
+def test_heartbeat_does_not_touch_an_ended_run(store):
+    db, _, _ = store
+    run = start_catchup_run(db, ["clip"], None)
+    end_catchup_run(db, run["run_id"], "done")
+    _age_heartbeat(db, run["run_id"], 5000)
+    before = db.conn.execute(
+        "SELECT heartbeat_at FROM batch_catchup_runs WHERE run_id = ?",
+        (run["run_id"],)).fetchone()[0]
+    heartbeat_catchup_run(db, run["run_id"])
+    after = db.conn.execute(
+        "SELECT heartbeat_at FROM batch_catchup_runs WHERE run_id = ?",
+        (run["run_id"],)).fetchone()[0]
+    assert after == before

@@ -475,7 +475,7 @@ def start_catchup_run(db, passes: list[str], launched_from: Optional[str]) -> di
 def heartbeat_catchup_run(db, run_id: str) -> None:
     db.conn.execute(
         "UPDATE batch_catchup_runs SET heartbeat_at = datetime('now') "
-        "WHERE run_id = ?",
+        "WHERE run_id = ? AND ended_at IS NULL",
         (run_id,),
     )
     db.conn.commit()
@@ -519,4 +519,5 @@ def read_catchup_status(db) -> Optional[dict]:
     ).fetchone()
     if row is None:
         return None
-    return {"checked_at": row["checked_at"], **json.loads(row["body"])}
+    # body first: the row's real checked_at must win over a body key.
+    return {**json.loads(row["body"]), "checked_at": row["checked_at"]}
