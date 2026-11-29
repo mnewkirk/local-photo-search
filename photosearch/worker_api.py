@@ -471,7 +471,26 @@ def _resolve_scope_ids(db, collection_id, directory, filters):
     empty dict, or one whose keys don't build any clause, is treated as
     "no scope" (whole library) rather than an all-rows IN list. Raises 404 when
     a scope is requested but matches zero photos.
+
+    `filters={"catchup": true}` is NOT part of the search vocabulary: it means
+    "every photo in an unfinished ingest batch" (ingest_batches.catchup_photo_ids)
+    and never reaches _build_filter_sql. Combined with a collection, a directory
+    or any other truthy filter key it is a 400 — never silently widened/narrowed.
+    A falsy `catchup` key is dropped and the rest resolves as before.
     """
+    if isinstance(filters, dict) and "catchup" in filters:
+        if filters.get("catchup"):
+            others = [k for k, v in filters.items() if k != "catchup" and v]
+            if collection_id is not None or directory is not None or others:
+                raise HTTPException(
+                    400, "catchup cannot be combined with collection_id, "
+                         "directory or other filters")
+            from .ingest_batches import catchup_photo_ids
+            ids = catchup_photo_ids(db)
+            if not ids:
+                raise HTTPException(404, "No unfinished batches to catch up")
+            return ids
+        filters = {k: v for k, v in filters.items() if k != "catchup"}
     if collection_id is not None:
         ids = db.get_collection_photo_ids(collection_id)
         if not ids:
@@ -505,6 +524,10 @@ def _resolve_scope_ids(db, collection_id, directory, filters):
 _CLAIM_RACE_RETRIES = 3
 
 
+def _is_catchup(filters) -> bool:
+    return isinstance(filters, dict) and bool(filters.get("catchup"))
+
+
 @router.post("/claim-batch")
 def claim_batch(req: ClaimRequest):
     """Claim a batch of unprocessed photos for a given pass type.
@@ -515,6 +538,7 @@ def claim_batch(req: ClaimRequest):
         # Scope to collection, directory, or a structured filter set if requested
         scope_ids = _resolve_scope_ids(
             db, req.collection_id, req.directory, req.filters)
+        scope_key = {"scope": "catchup"} if _is_catchup(req.filters) else {}
 
         # Two phases, so the SQLite WRITER LOCK is never held across the scan.
         #
@@ -544,7 +568,7 @@ def claim_batch(req: ClaimRequest):
                 # which matters: the worker retires a pass on an empty queue,
                 # so a lost race must never look like one.
                 return JSONResponse({"batch_id": None, "pass_type": req.pass_type,
-                                     "photos": []})
+                                     "photos": [], **scope_key})
 
             cand_ids = [p["id"] for p in candidates]
             db.conn.execute("BEGIN IMMEDIATE")
@@ -576,7 +600,7 @@ def claim_batch(req: ClaimRequest):
             # queue. Report "no batch" without the empty-queue semantics by
             # telling the worker explicitly that it was contended.
             return JSONResponse({"batch_id": None, "pass_type": req.pass_type,
-                                 "photos": [], "contended": True})
+                                 "photos": [], "contended": True, **scope_key})
 
         # Count how many remain unclaimed after this batch. Uses a COUNT(*)
         # rather than materializing every unprocessed row — with N concurrent
@@ -637,12 +661,12 @@ def claim_batch(req: ClaimRequest):
                 from .video_describe_store import describe_input
                 result_photos[-1]["describe_input"] = describe_input(db.conn, p["id"])
 
-        return ClaimResponse(
+        return {**ClaimResponse(
             batch_id=batch_id,
             pass_type=req.pass_type,
             photos=result_photos,
             remaining=remaining,
-        )
+        ).model_dump(), **scope_key}
 
 
 # ---------------------------------------------------------------------------
@@ -1708,6 +1732,8 @@ def clear_pass(req: ClearPassRequest):
 
     If collection_id is set, only affects photos in that collection.
     """
+    if _is_catchup(req.filters):
+        raise HTTPException(400, "clear-pass cannot target the catch-up scope")
     with _get_db() as db:
         photo_ids = _resolve_scope_ids(
             db, req.collection_id, req.directory, req.filters)
@@ -2048,10 +2074,13 @@ def worker_status(
         for pass_type in requested:
             queue[pass_type] = _count_scoped(db, pass_type, scope_ids)
 
-        return {
+        out = {
             "active_claims": active,
             "queue_depth": queue,
             "collection_id": collection_id,
             "directory": directory,
             "filters": filters_obj,
         }
+        if _is_catchup(filters_obj):
+            out["scope"] = "catchup"
+        return out
