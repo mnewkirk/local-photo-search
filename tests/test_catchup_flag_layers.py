@@ -176,7 +176,7 @@ class _Session:
         raise AssertionError(f"unexpected {method} {url}")
 
 
-def _drive(monkeypatch, tmp_path, session):
+def _drive(monkeypatch, tmp_path, session, passes=("clip",)):
     monkeypatch.setattr(W.requests, "Session", lambda: session)
     monkeypatch.setattr(W, "_download_batch", lambda c, photos, d: {p["id"]: "x" for p in photos})
     monkeypatch.setattr(W, "_process_clip", lambda d, **k: [{"photo_id": 1}])
@@ -191,7 +191,7 @@ def _drive(monkeypatch, tmp_path, session):
         def start(self): pass
         def stop(self): pass
     monkeypatch.setattr(W, "_ClaimHeartbeat", _HB)
-    W.run_worker(server="http://fake", passes=["clip"], filters={"catchup": True})
+    W.run_worker(server="http://fake", passes=list(passes), filters={"catchup": True})
 
 
 def _status(scope=True):
@@ -220,6 +220,17 @@ def test_worker_aborts_without_scope_echo(monkeypatch, tmp_path):
     assert str(ei.value.code) == ("server did not confirm the catch-up scope — "
                                   "refusing to claim")
     assert not any(k == "claim" for k, _ in s.requests)
+
+
+def test_worker_scope_handshake_asks_for_one_pass(monkeypatch, tmp_path):
+    """The scope echo does not depend on passes: the handshake counts one
+    pass, not the whole pipeline (each count is a scan on the NAS)."""
+    s = _Session(_status(scope=False), [])
+    with pytest.raises(SystemExit):
+        _drive(monkeypatch, tmp_path, s, passes=("clip", "faces", "quality"))
+    statuses = [p for k, p in s.requests if k == "status"]
+    assert statuses[0]["passes"] == "clip"
+    assert statuses[0]["filters"] == {"catchup": True}
 
 
 def test_worker_aborts_when_initial_status_fails(monkeypatch, tmp_path):

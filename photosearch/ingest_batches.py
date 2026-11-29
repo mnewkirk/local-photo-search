@@ -455,6 +455,11 @@ def start_catchup_run(db, passes: list[str], launched_from: Optional[str]) -> di
         if live is not None:
             db.conn.rollback()
             raise CatchupRunning(live)
+        # Every unended row left is stale (not live): retire it, so a dead
+        # marker can never be revived later by an unrelated worker claim.
+        db.conn.execute(
+            "UPDATE batch_catchup_runs SET ended_at = datetime('now'), "
+            "end_reason = 'superseded' WHERE ended_at IS NULL")
         run_id = uuid.uuid4().hex
         db.conn.execute(
             "INSERT INTO batch_catchup_runs (run_id, passes, launched_from) "
@@ -516,6 +521,22 @@ def write_catchup_status(db, body: dict) -> None:
         (json.dumps(body),),
     )
     db.conn.commit()
+
+
+def catchup_status_stale(db, status: Optional[dict]) -> bool:
+    """Can a click trust ``status["passes_needed"]``? No (True) when there is
+    no status, when the run that wrote it yielded mid-loop (``partial``), or
+    when any candidate batch was created/changed after it was checked — a
+    day ingested since then has passes the record does not list. One cheap
+    MAX() query, no ``batch_state``."""
+    if not status or status.get("partial"):
+        return True
+    row = db.conn.execute(
+        "SELECT MAX(MAX(COALESCE(updated_at, ''), COALESCE(created_at, ''))) "
+        "FROM ingest_batches WHERE dismissed_at IS NULL AND ready_at IS NULL"
+    ).fetchone()
+    newest = row[0] if row else None
+    return bool(newest) and newest > str(status.get("checked_at") or "")
 
 
 def read_catchup_status(db) -> Optional[dict]:

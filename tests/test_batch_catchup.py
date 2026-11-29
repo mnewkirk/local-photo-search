@@ -234,6 +234,8 @@ def test_settled_batch_skipped_until_changed(db):
         assert counter[b1] == 1
         res = _run(db)
         assert res["settled_skipped"] == 1 and counter[b1] == 1
+        # a skipped settled batch is still a ready one (the card's "N of M ready")
+        assert res["ready"] == 1
         # register_batch growth -> rechecked
         _grow(db, DIRS[0])
         res = _run(db)
@@ -473,3 +475,78 @@ def test_get_catchup_run(db):
     ingest_batches.end_catchup_run(db, run["run_id"], "drained")
     got = ingest_batches.get_catchup_run(db, run["run_id"])
     assert got["end_reason"] == "drained" and got["passes"] == ["clip"]
+
+
+def test_ready_counted_when_only_optional_step_runnable(db):
+    """`rank_measure` is optional: `ready` is True while next_action still
+    says advance_nas. That batch is ready and must be counted as such."""
+    b1, _ = _make_batch(db, DIRS[0])
+
+    def optional_only(db_, batch_id):
+        st = _ready_state(db_, batch_id)
+        st["next_action"] = "advance_nas"
+        return st
+    with _patch_state({b1: optional_only}):
+        res = _run(db, runners=_fake_runners([]))
+    assert res["ready"] == 1
+    assert str(b1) not in res["settled"]     # something runnable: not settled
+
+
+def test_stale_marker_revived_by_out_of_scope_claim_is_ended(db):
+    """An old heartbeat kept "live" only by a claim OUTSIDE the catch-up
+    scope is a dead run: the apply ends it as `stale`."""
+    _make_batch(db, DIRS[0])
+    other = db.add_photo(filepath="2091/2091-01-01_other/x.jpg", filename="x.jpg",
+                         date_taken="2091-01-01T10:00:00")
+    run = ingest_batches.start_catchup_run(db, ["clip"], "test")
+    _age_heartbeat(db, run["run_id"])
+    _claim(db, [other])
+    assert ingest_batches.live_catchup_run(db) is not None   # revived
+    res = _run(db, runners=_fake_runners([]))
+    assert res["run"] is None
+    got = ingest_batches.get_catchup_run(db, run["run_id"])
+    assert got["ended_at"] and got["end_reason"] == "stale"
+
+
+def test_stale_marker_with_in_scope_claim_is_kept(db):
+    _, ids = _make_batch(db, DIRS[0])
+    run = ingest_batches.start_catchup_run(db, ["clip"], "test")
+    _age_heartbeat(db, run["run_id"])
+    _claim(db, ids[:1])
+    _run(db, runners=_fake_runners([]))
+    assert ingest_batches.get_catchup_run(db, run["run_id"])["ended_at"] is None
+
+
+def test_dry_run_never_ends_a_stale_marker(db):
+    _make_batch(db, DIRS[0])
+    other = db.add_photo(filepath="2091/2091-01-01_other/x.jpg", filename="x.jpg",
+                         date_taken="2091-01-01T10:00:00")
+    run = ingest_batches.start_catchup_run(db, ["clip"], "test")
+    _age_heartbeat(db, run["run_id"])
+    _claim(db, [other])
+    _run(db, apply=False)
+    assert ingest_batches.get_catchup_run(db, run["run_id"])["ended_at"] is None
+
+
+def test_yield_marks_status_partial(db, monkeypatch):
+    _make_batch(db, DIRS[0])
+    _make_batch(db, DIRS[1])
+    held = {"v": False}
+    monkeypatch.setattr(ingest, "sweep_lock_held", lambda p: held["v"])
+
+    def after(b, s):
+        held["v"] = True
+    _run(db, runners=_fake_runners([], after=after))
+    assert ingest_batches.read_catchup_status(db)["partial"] is True
+    held["v"] = False
+    _run(db, runners=_fake_runners([]))
+    assert ingest_batches.read_catchup_status(db)["partial"] is False
+
+
+def test_summary_line_counts_unchanged(db):
+    b1, _ = _make_batch(db, DIRS[0])
+    with _patch_state({b1: _ready_state}):
+        _run(db)
+        res = _run(db)
+    line = batch_catchup.summary_line(res, True)
+    assert "1 unchanged" in line

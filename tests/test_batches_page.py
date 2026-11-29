@@ -60,3 +60,10 @@ def test_catchup_poll_and_launch_errors_are_separate(client):
     assert "setLaunchErr(null)" in html  # a launch clears the launch error
     assert "setCatchupErr" not in html
     assert html.count("// Page\n") == 1
+
+
+def test_catchup_launch_reports_kick_only_and_kick_failure(client):
+    html = _page(client)
+    assert "No worker passes needed — ran the NAS advance only." in html
+    assert "NAS advance not started: " in html
+    assert "fleet === null" in html and "kick.started === false" in html

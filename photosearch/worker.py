@@ -1897,9 +1897,11 @@ def run_worker(
     # A 404 "No unfinished batches" here means there is nothing to do.
     if filters and filters.get("catchup"):
         try:
+            # One pass is enough: the scope echo does not depend on passes,
+            # and every counted pass is a scan on the NAS.
             status = _retry(lambda: client.get_status(
-                collection_id=collection_id, directory=directory, passes=passes,
-                filters=filters,
+                collection_id=collection_id, directory=directory,
+                passes=passes[:1], filters=filters,
             ), label="status")
         except CatchupComplete:
             print(f"\n{CATCHUP_DONE_DETAIL} — nothing to do.")

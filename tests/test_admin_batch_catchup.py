@@ -449,3 +449,41 @@ def test_request_intent_rules():
         "Launch a catch-up fleet over every unfinished batch")
     assert infer_intent("POST", "/api/admin/batch-catchup-kick", "") == (
         "Run the catch-up advance on the NAS now")
+
+
+# -------------------------------------------------------------------------
+# Final-review fixes
+# -------------------------------------------------------------------------
+
+def test_stale_status_launches_all_passes(client, db, launch):
+    """A batch ingested after the last check: its passes are not in
+    passes_needed yet, so the click launches every worker pass."""
+    _make_batch(db)
+    ingest_batches.write_catchup_status(db, {"passes_needed": []})
+    db.conn.execute("UPDATE batch_catchup_status SET checked_at = "
+                    "datetime('now', '-60 seconds')")
+    db.conn.commit()
+    r = client.post("/api/admin/batch-catchup", json={})
+    assert r.status_code == 200, r.text
+    assert r.json()["passes"] == list(batch_state.WORKER_PASSES)
+    assert _passes_of(_fleet_cmds(launch)[0]) == list(batch_state.WORKER_PASSES)
+
+
+def test_partial_status_launches_all_passes(client, db, launch):
+    _make_batch(db)
+    ingest_batches.write_catchup_status(db, {"passes_needed": ["clip"], "partial": True})
+    db.conn.execute("UPDATE batch_catchup_status SET checked_at = "
+                    "datetime('now', '+5 seconds')")
+    db.conn.commit()
+    r = client.post("/api/admin/batch-catchup", json={})
+    assert r.status_code == 200, r.text
+    assert r.json()["passes"] == list(batch_state.WORKER_PASSES)
+
+
+def test_per_batch_launch_refused_while_ui_fleet_alive(client, db, launch):
+    batch_id = _make_batch(db)
+    launch["alive"] = True
+    r = client.post("/api/admin/batch-launch-fleet", json={"batch_id": batch_id})
+    assert r.status_code == 409
+    assert r.json()["detail"] == "a worker fleet is already running on this machine"
+    assert _fleet_cmds(launch) == []

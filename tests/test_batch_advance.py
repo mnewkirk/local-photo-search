@@ -55,6 +55,14 @@ def _reset_batch_cache():
 
 
 @pytest.fixture(autouse=True)
+def _no_ui_fleet(monkeypatch):
+    """`subprocess.run` is faked to succeed here, so the real
+    `run-workers.sh --alive` probe would read as "a fleet is alive"."""
+    from photosearch import admin_api
+    monkeypatch.setattr(admin_api, "_ui_fleet_alive", lambda: False)
+
+
+@pytest.fixture(autouse=True)
 def _no_nas_url(monkeypatch):
     """Most tests are the single-machine case. A stray PHOTOSEARCH_NAS_URL in
     the developer's environment would silently flip every endpoint into the

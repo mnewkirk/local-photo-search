@@ -250,6 +250,8 @@ def catchup_summary_endpoint():
         return {
             "candidates": len(ingest_batches.catchup_candidates(db)),
             "status": status,
+            # True: the click must launch every worker pass, not passes_needed.
+            "status_stale": ingest_batches.catchup_status_stale(db, status),
             "run": ingest_batches.live_catchup_run(db),
             "list_limit": _CATCHUP_LIST_LIMIT,
         }
@@ -262,6 +264,8 @@ def catchup_run_endpoint(body: CatchupRunRequest):
                       json_body={"passes": body.passes,
                                  "launched_from": body.launched_from})
     from .batch_state import WORKER_PASSES
+    if not body.passes:
+        raise HTTPException(400, "passes must not be empty")
     bad = [p for p in body.passes if p not in WORKER_PASSES]
     if bad:
         raise HTTPException(400, f"unknown pass(es): {', '.join(bad)}")

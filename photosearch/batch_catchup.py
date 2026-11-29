@@ -36,6 +36,7 @@ from . import batch_advance, batch_state, ingest, ingest_batches, sharpness_back
 from .ingest_batches import (
     CATCHUP_FULL_RECHECK_SECONDS,
     CATCHUP_MAX_FAILURES,
+    CATCHUP_STALE_SECONDS,
 )
 
 # SQLite's datetime('now') format (UTC, no fractional seconds) — the one
@@ -150,7 +151,7 @@ def _empty_body() -> dict:
             "needs_fleet": 0, "waiting": 0, "advanced": 0, "blocked": 0,
             "errors": 0, "failed_out": 0, "passes_needed": [],
             "error_batches": [], "settled": {}, "failures": {},
-            "duration_s": 0.0}
+            "partial": False, "duration_s": 0.0}
 
 
 def _say(on_line, text: str) -> None:
@@ -187,6 +188,12 @@ def run_catchup(db, *, db_path: str, apply: bool,
         if ingest_batches.any_live_claims(db, scope_ids):
             # FIRST, before anything below can return early.
             ingest_batches.heartbeat_catchup_run(db, run["run_id"])
+        elif _age_s(now, run.get("heartbeat_at")) > CATCHUP_STALE_SECONDS:
+            # Kept "live" only by a claim OUTSIDE the catch-up scope (any
+            # worker claim anywhere satisfies live_catchup_run): the fleet
+            # it described is gone. End it so it stops blocking launches.
+            ingest_batches.end_catchup_run(db, run["run_id"], "stale")
+            run = None
 
     if ingest.sweep_lock_held(db_path):
         return out(SKIP_SWEEP, run)
@@ -235,6 +242,7 @@ def _loop(db, *, db_path, apply, body, run, scope_ids, on_line, runners, now,
                 and prior.get("updated_at") == cand["updated_at"]
                 and _age_s(now, prior.get("checked_at")) < CATCHUP_FULL_RECHECK_SECONDS):
             body["settled_skipped"] += 1
+            body["ready"] += 1        # settled means ready: the card reads "N of M ready"
             continue
         settled.pop(key, None)
 
@@ -257,6 +265,9 @@ def _loop(db, *, db_path, apply, body, run, scope_ids, on_line, runners, now,
             ingest_batches.heartbeat_catchup_run(db, run["run_id"])
 
     body["passes_needed"] = [p for p in batch_state.WORKER_PASSES if p in needed]
+    # A yielded run saw only part of the candidates: its passes_needed is a
+    # lower bound, so a click must not trust it (GET /catchup status_stale).
+    body["partial"] = skipped == SKIP_YIELD
 
     # A failed-out batch was never re-derived, so its pending passes are not
     # in `needed`: it must hold the marker open too.
@@ -308,8 +319,11 @@ def _one_batch(db, cand, *, apply, runners, body, needed, settled, failures,
     if any(r["state"] == "blocked" for r in rows):
         body["blocked"] += 1
 
-    if state["ready"] and state["next_action"] is None:
+    if state["ready"]:
+        # Counted before the next_action test: a ready batch with only the
+        # optional rank_measure runnable is still ready.
         body["ready"] += 1
+    if state["ready"] and state["next_action"] is None:
         settled[key] = {"photo_count": cand["photo_count"],
                         "updated_at": cand["updated_at"], "checked_at": checked_at}
         failures.pop(key, None)
@@ -338,6 +352,7 @@ def summary_line(res: dict, apply: bool) -> str:
     passes = ", ".join(res["passes_needed"]) or "none"
     line = (f"Catch-up {'applied' if apply else 'dry run'}: "
             f"{res['candidates']} batches · {res['ready']} ready · "
+            f"{res.get('settled_skipped', 0)} unchanged · "
             f"{res['needs_fleet']} need a fleet · {res['waiting']} waiting on workers · "
             f"{res['advanced']} advanced · {res['blocked']} blocked · "
             f"{res['errors']} errors · {res['failed_out']} gave up · "

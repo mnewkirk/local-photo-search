@@ -1677,6 +1677,9 @@ def admin_batch_launch_fleet(req: BatchLaunchFleetRequest):
     if _catchup_run_live():
         raise HTTPException(
             409, "a catch-up fleet is running — it already covers this batch")
+    if _ui_fleet_alive():
+        # A second `run-workers.sh --name ui` would kill the running fleet.
+        raise HTTPException(409, "a worker fleet is already running on this machine")
 
     from . import batch_advance, web
     from .batch_state import WORKER_PASSES, fleet_launch_passes
@@ -1878,7 +1881,12 @@ def admin_batch_catchup(req: BatchCatchupRequest):
         raise HTTPException(409, "a worker fleet is already running on this machine")
 
     status = s.get("status")
-    passes = list(status.get("passes_needed") or []) if status else list(WORKER_PASSES)
+    # A stale record (no status, a mid-loop yield, or a batch changed since
+    # the check) under-reports: launch the whole pipeline instead.
+    if not status or s.get("status_stale"):
+        passes = list(WORKER_PASSES)
+    else:
+        passes = list(status.get("passes_needed") or [])
 
     fleet = run = None
     if passes:

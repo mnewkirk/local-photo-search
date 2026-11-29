@@ -759,6 +759,7 @@
           ? e('div', { className: 'muted' },
               'Showing the newest ' + d.list_limit + '; catch-up covers all '
               + candidates + '.') : null,
+        props.note ? e('div', { className: 'muted' }, props.note) : null,
         props.err ? e('div', { className: 'error' }, props.err) : null);
     }
 
@@ -797,6 +798,8 @@
       var _pe = useState(null);         var pollErr = _pe[0];   var setPollErr = _pe[1];
       var _le = useState(null);         var launchErr = _le[0]; var setLaunchErr = _le[1];
       var _cub = useState(false);       var catchupBusy = _cub[0]; var setCatchupBusy = _cub[1];
+      // What the last click actually did when it was less than a fleet.
+      var _ln = useState(null);         var launchNote = _ln[0]; var setLaunchNote = _ln[1];
 
       // Returns its fetch chain so PS.poll waits for it before re-arming.
       function loadCatchup(signal) {
@@ -814,7 +817,20 @@
       function launchCatchup() {
         setCatchupBusy(true);
         setLaunchErr(null);
+        setLaunchNote(null);
         postJSON('/api/admin/batch-catchup', { count: workerCount })
+          .then(function (res) {
+            // Never silent: a click that launched no fleet, or whose NAS
+            // advance did not start, says so.
+            var notes = [];
+            if (res && res.fleet === null) {
+              notes.push('No worker passes needed — ran the NAS advance only.');
+            }
+            if (res && res.kick && res.kick.started === false) {
+              setLaunchErr('NAS advance not started: ' + (res.kick.reason || 'unknown reason'));
+            }
+            setLaunchNote(notes.length ? notes.join(' ') : null);
+          })
           .catch(function (ex) { setLaunchErr(errText(ex)); })
           .then(function () { return loadCatchup(); })
           .then(function () { setCatchupBusy(false); });
@@ -1058,7 +1074,7 @@
             + 'and whether each step is running, queued, waiting or needs launching.'),
           e(SweepBanner, { sweep: list && list.sweep }),
           e(CatchupCard, {
-            data: catchup, err: launchErr || pollErr, busy: catchupBusy,
+            data: catchup, err: launchErr || pollErr, note: launchNote, busy: catchupBusy,
             workerCount: workerCount, onWorkerCount: setWorkerCount,
             onLaunch: launchCatchup,
           }),

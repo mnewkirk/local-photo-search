@@ -214,7 +214,7 @@ Order of one run:
   - `test_batch_advance_respects_catchup_lock`: lock held → `batch-advance --apply` exits non-zero with the message; dry run unaffected
   - `test_cli_output`: `batch-catchup` without `--apply` prints a line starting `Catch-up dry run:`
 - [ ] **Step 2: Run** `venv/bin/pytest tests/test_batch_catchup.py -v` — expect FAIL.
-- [ ] **Step 3: Implement** module and CLI (`@cli.command("batch-catchup")`, `--db` with `envvar="PHOTOSEARCH_DB"`, `--apply`). Output: one line per batch acted on (`  [<directory>] advanced: <steps>` / `deferred: ...` / `error: ...`), then `Catch-up <applied|dry run>: <candidates> batches · <ready> ready · <needs_fleet> need a fleet · <waiting> waiting on workers · <advanced> advanced · <blocked> blocked · <errors> errors · <failed_out> gave up · passes needed: <list or none>`; skipped → `Catch-up skipped: <reason>`, exit 0.
+- [ ] **Step 3: Implement** module and CLI (`@cli.command("batch-catchup")`, `--db` with `envvar="PHOTOSEARCH_DB"`, `--apply`). Output: one line per batch acted on (`  [<directory>] advanced: <steps>` / `deferred: ...` / `error: ...`), then `Catch-up <applied|dry run>: <candidates> batches · <ready> ready · <settled_skipped> unchanged · <needs_fleet> need a fleet · <waiting> waiting on workers · <advanced> advanced · <blocked> blocked · <errors> errors · <failed_out> gave up · passes needed: <list or none>`; skipped → `Catch-up skipped: <reason>`, exit 0.
 - [ ] **Step 4: Run** `venv/bin/pytest tests/test_batch_catchup.py tests/test_batch_advance.py -v` — expect PASS.
 - [ ] **Step 5: Commit** `feat(batches): batch-catchup CLI advances every unfinished batch`.
 

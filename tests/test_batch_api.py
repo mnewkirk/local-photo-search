@@ -530,7 +530,8 @@ class TestCatchupEndpoints:
         resp = client.get("/api/batches/catchup")
         assert resp.status_code == 200
         data = resp.json()
-        assert set(data) == {"candidates", "status", "run", "list_limit"}
+        assert set(data) == {"candidates", "status", "run", "list_limit",
+                             "status_stale"}
         assert data["candidates"] >= 1
         assert data["list_limit"] == 50
         assert data["run"] is None
@@ -542,6 +543,37 @@ class TestCatchupEndpoints:
     def test_catchup_get_without_status(self, client):
         data = client.get("/api/batches/catchup").json()
         assert data["status"] is None
+        assert data["status_stale"] is True
+
+    @staticmethod
+    def _age_status(db, seconds):
+        db.conn.execute("UPDATE batch_catchup_status SET checked_at = "
+                        "datetime('now', ?)", (f"{seconds:+d} seconds",))
+        db.conn.commit()
+
+    def test_catchup_status_fresh_when_checked_after_every_batch(self, client, db):
+        _make_batch(db)
+        ingest_batches.write_catchup_status(db, {"passes_needed": []})
+        self._age_status(db, 5)          # checked strictly after the batch changed
+        assert client.get("/api/batches/catchup").json()["status_stale"] is False
+
+    def test_catchup_status_stale_when_a_batch_changed_after_the_check(self, client, db):
+        batch_id, _ = _make_batch(db)
+        ingest_batches.write_catchup_status(db, {"passes_needed": []})
+        self._age_status(db, -60)        # the check predates the batch
+        assert client.get("/api/batches/catchup").json()["status_stale"] is True
+
+    def test_catchup_status_stale_when_partial(self, client, db):
+        _make_batch(db)
+        ingest_batches.write_catchup_status(db, {"passes_needed": [], "partial": True})
+        self._age_status(db, 5)
+        assert client.get("/api/batches/catchup").json()["status_stale"] is True
+
+    def test_catchup_run_rejects_empty_passes(self, client):
+        resp = client.post("/api/batches/catchup/run",
+                           json={"passes": [], "launched_from": None})
+        assert resp.status_code == 400
+        assert client.get("/api/batches/catchup").json()["run"] is None
 
     def test_catchup_route_not_shadowed_by_batch_id(self, client):
         assert client.get("/api/batches/catchup").status_code == 200

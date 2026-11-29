@@ -207,3 +207,16 @@ def test_heartbeat_does_not_touch_an_ended_run(store):
         "SELECT heartbeat_at FROM batch_catchup_runs WHERE run_id = ?",
         (run["run_id"],)).fetchone()[0]
     assert after == before
+
+
+def test_start_run_supersedes_stale_unended_rows(store):
+    db, _, _ = store
+    old = start_catchup_run(db, ["clip"], "first")
+    _age_heartbeat(db, old["run_id"], 2701)
+    assert live_catchup_run(db) is None
+    new = start_catchup_run(db, ["faces"], "second")
+    rows = {r["run_id"]: dict(r) for r in db.conn.execute(
+        "SELECT run_id, ended_at, end_reason FROM batch_catchup_runs")}
+    assert rows[old["run_id"]]["ended_at"] and rows[old["run_id"]]["end_reason"] == "superseded"
+    assert rows[new["run_id"]]["ended_at"] is None
+    assert live_catchup_run(db)["run_id"] == new["run_id"]
