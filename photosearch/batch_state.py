@@ -375,17 +375,16 @@ def _failed_sql(pass_type: str) -> tuple[str, tuple]:
         (pass_type,),
     )
 
-def _worker_step(db, pass_type: str, ids: list[int], total: int,
-                 described: int, running: set[str], open_steps: set[str],
-                 completed: set[str], batch_total: int | None = None) -> dict:
-    """`total` / `described` are already scoped to the pass's media
-    (db.PASS_MEDIA — a still pass never counts the batch's videos), so a
-    batch holding videos can still read `completed` on its image passes.
-    `batch_total` is the whole batch; a pass with nothing of its media in a
-    non-empty batch is trivially complete."""
+def _pass_counts(db, pass_type: str, ids: list[int], total: int,
+                 described: int) -> dict:
+    """One worker pass's numbers over `ids`: ``eligible``, ``remaining``,
+    ``failed``, ``done``, ``stuck`` and ``detail``. `total` / `described` are
+    already scoped to the pass's media (``_pass_media_counts``).
+
+    The ONE place a pass is counted: a batch card (``_worker_step``) and the
+    Catch-up card's live overlay (``worker_pass_counts`` via
+    ``batch_api._live_counts``) both call it, so the two never disagree."""
     from . import worker_api  # deferred: pulls in FastAPI
-    if batch_total is None:
-        batch_total = total
 
     # The `if ids else 0` guard is load-bearing, not defensive tidiness:
     # every branch of db.count_unprocessed_photos tests `if photo_ids:`, so an
@@ -445,6 +444,68 @@ def _worker_step(db, pass_type: str, ids: list[int], total: int,
     disjoint = _REMAINING_FILTERS_ATTEMPTS[pass_type]
     done = max(0, eligible - remaining - failed if disjoint else eligible - remaining)
     stuck = (remaining == 0) if disjoint else (remaining == failed)
+    return {"eligible": eligible, "remaining": remaining, "failed": failed,
+            "done": done, "stuck": stuck, "detail": detail}
+
+
+def _pass_media_counts(db, pass_type: str, ids: list[int],
+                       cache: dict) -> tuple[int, int]:
+    """(total, described) of `ids` for `pass_type`'s media (db.PASS_MEDIA):
+    the image passes count only stills, the "any" passes everything. `cache`
+    (one dict per id list) keeps a batch at most two extra COUNTs per media
+    kind."""
+    kind = PASS_MEDIA[pass_type]
+    if pass_type in _VIDEO_DESCRIBED_TOO:
+        # "any" text passes: a video that can never be described (Live,
+        # unreadable, scan error) is not work for them — drop it from the
+        # total so it cannot hold the step at needs_queue / waiting.
+        a_total, a_described = _media_counts_kind(db, kind, pass_type, ids, cache)
+        if ("never_described",) not in cache:
+            from .video_describe_store import never_described_sql
+            cache[("never_described",)] = _count_where(db, ids, never_described_sql("p"))
+        return a_total - cache[("never_described",)], a_described
+    return _media_counts_kind(db, kind, pass_type, ids, cache)
+
+
+def _media_counts_kind(db, kind: str, pass_type: str, ids: list[int],
+                       cache: dict) -> tuple[int, int]:
+    key = ("kind", kind)
+    if key not in cache:
+        frag = media_sql(pass_type, "p")
+        desc = "p.description IS NOT NULL AND p.description != ''"
+        if frag is None:
+            cache[key] = (len(ids), _count_where(db, ids, desc))
+        else:
+            cache[key] = (_count_where(db, ids, frag),
+                          _count_where(db, ids, f"{desc} AND {frag}"))
+    return cache[key]
+
+
+def worker_pass_counts(db, pass_type: str, ids: list[int],
+                       cache: dict | None = None) -> dict:
+    """``{total, eligible, remaining, failed, done, stuck}`` for one worker
+    pass over any id list, counted exactly as a batch card counts it."""
+    cache = {} if cache is None else cache
+    total, described = _pass_media_counts(db, pass_type, ids, cache)
+    c = _pass_counts(db, pass_type, ids, total, described)
+    return {"total": total, "eligible": c["eligible"], "remaining": c["remaining"],
+            "failed": c["failed"], "done": c["done"], "stuck": c["stuck"]}
+
+
+def _worker_step(db, pass_type: str, ids: list[int], total: int,
+                 described: int, running: set[str], open_steps: set[str],
+                 completed: set[str], batch_total: int | None = None) -> dict:
+    """`total` / `described` are already scoped to the pass's media
+    (db.PASS_MEDIA — a still pass never counts the batch's videos), so a
+    batch holding videos can still read `completed` on its image passes.
+    `batch_total` is the whole batch; a pass with nothing of its media in a
+    non-empty batch is trivially complete."""
+    if batch_total is None:
+        batch_total = total
+
+    c = _pass_counts(db, pass_type, ids, total, described)
+    remaining, failed, detail = c["remaining"], c["failed"], c["detail"]
+    eligible, done, stuck = c["eligible"], c["done"], c["stuck"]
 
     # Precedence: running > completed > blocked > queued > waiting > needs_queue.
     #
@@ -804,36 +865,9 @@ def batch_state(db, batch_id: int) -> dict:
     running = _running_passes(db, id_set)
     open_steps = set(ingest_batches.open_jobs(db, batch_id))
     closed = ingest_batches.closed_jobs(db, batch_id)
-    # Per-media totals (db.PASS_MEDIA): the image passes count only the
-    # batch's stills, the "any" passes everything. Cached per media kind so a
-    # batch costs at most two extra COUNTs.
-    media_totals: dict[str, tuple[int, int]] = {}
-
-    never_described: list[int] = []
-
-    def _media_counts(pass_type: str) -> tuple[int, int]:
-        kind = PASS_MEDIA[pass_type]
-        if pass_type in _VIDEO_DESCRIBED_TOO:
-            # "any" text passes: a video that can never be described (Live,
-            # unreadable, scan error) is not work for them — drop it from the
-            # total so it cannot hold the step at needs_queue / waiting.
-            a_total, a_described = _media_counts_kind(kind, pass_type)
-            if not never_described:
-                from .video_describe_store import never_described_sql
-                never_described.append(_count_where(db, ids, never_described_sql("p")))
-            return a_total - never_described[0], a_described
-        return _media_counts_kind(kind, pass_type)
-
-    def _media_counts_kind(kind: str, pass_type: str) -> tuple[int, int]:
-        if kind not in media_totals:
-            frag = media_sql(pass_type, "p")
-            desc = "p.description IS NOT NULL AND p.description != ''"
-            if frag is None:
-                media_totals[kind] = (total, _count_where(db, ids, desc))
-            else:
-                media_totals[kind] = (_count_where(db, ids, frag),
-                                      _count_where(db, ids, f"{desc} AND {frag}"))
-        return media_totals[kind]
+    # Per-media totals (db.PASS_MEDIA), cached per media kind so a batch
+    # costs at most two extra COUNTs — see _pass_media_counts.
+    media_cache: dict = {}
 
     # STEP_ORDER is a valid topological order for DEPENDS_ON (every
     # dependency appears before its dependent), so one forward pass suffices
@@ -844,7 +878,7 @@ def batch_state(db, batch_id: int) -> dict:
         if step == "ingest":
             row = _ingest_step(batch, sweep, total)
         elif step in WORKER_PASSES:
-            p_total, p_described = _media_counts(step)
+            p_total, p_described = _pass_media_counts(db, step, ids, media_cache)
             row = _worker_step(db, step, ids, p_total, p_described, running,
                                open_steps, completed, batch_total=total)
         elif step == "stacking":

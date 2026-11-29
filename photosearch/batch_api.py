@@ -263,47 +263,37 @@ def catchup_summary_endpoint():
 # ---------------------------------------------------------------------------
 #
 # The cron's per-step totals are up to 30 minutes old; while a catch-up fleet
-# drains, the card overlays its worker-pass nodes with these counts. Same
-# non-blocking `_lock` as the per-batch memo (never wait: a stale memo or
-# `{computing: true}`), memoized for `_LIVE_TTL_SECONDS` per (db, run).
+# drains, the card overlays its worker-pass nodes with these counts. Its own
+# non-blocking `_live_lock` (never wait: a stale memo or `{computing: true}`),
+# so a per-batch derivation never starves it, memoized for
+# `_LIVE_TTL_SECONDS` per (db, run); an older run's entry is evicted.
 
 _LIVE_TTL_SECONDS = 45
 
 # (db_path, run_id) -> (computed_at_monotonic, response_dict)
 _live_memo: dict[tuple[str, str], tuple[float, dict]] = {}
+_live_lock = threading.Lock()
 
 
 def _live_counts(db, passes: list[str]) -> dict:
-    """``{pass: {total, remaining, running}}`` over every candidate batch's
-    photos: the same scoped count ``/api/worker/status`` uses, media-scoped
-    via ``db.PASS_MEDIA`` like ``batch_state._worker_step``. ``total`` is
-    what the pass can act on (described photos for the description-gated
-    passes), so ``total - remaining`` reads as done."""
-    from . import batch_state, worker_api
-    from .db import media_sql
+    """``{pass: {total, eligible, remaining, failed, done, stuck, running}}``
+    over every candidate batch's photos, counted by
+    ``batch_state.worker_pass_counts`` — the same helper a batch card's
+    worker step uses (eligibility gates, PASS_MEDIA, failed/exhausted, the
+    faces empty-output rule) — so the overlay never reads `completed` where
+    the batch cards read `blocked` or `waiting`."""
+    from . import batch_state
 
     ids = ingest_batches.catchup_photo_ids(db)
     running = batch_state._running_passes(db, set(ids)) if ids else set()
-    described = "p.description IS NOT NULL AND p.description != ''"
+    cache: dict = {}
     out = {}
     for pass_type in passes:
         if pass_type not in batch_state.WORKER_PASSES:
             continue
-        if not ids:
-            # Never call _count_scoped with an empty list: it means the
-            # whole library.
-            out[pass_type] = {"total": 0, "remaining": 0, "running": False}
-            continue
-        frags = [f for f in (media_sql(pass_type, "p"),) if f]
-        if pass_type in batch_state._DESCRIPTION_GATED:
-            frags.append(described)
-        total = (batch_state._count_where(db, ids, " AND ".join(frags))
-                 if frags else len(ids))
-        out[pass_type] = {
-            "total": total,
-            "remaining": worker_api._count_scoped(db, pass_type, ids),
-            "running": pass_type in running,
-        }
+        # worker_pass_counts guards an empty id list (never the whole library).
+        counts = batch_state.worker_pass_counts(db, pass_type, ids, cache)
+        out[pass_type] = {**counts, "running": pass_type in running}
     return out
 
 
@@ -316,11 +306,15 @@ def catchup_live_endpoint():
     if run is None:
         return {"live": False}
 
-    key = (_current_db_path(), run["run_id"])
+    db_path = _current_db_path()
+    key = (db_path, run["run_id"])
+    # Evict this DB's entries for any other (older) run.
+    for k in [k for k in list(_live_memo) if k[0] == db_path and k != key]:
+        _live_memo.pop(k, None)
     cached = _live_memo.get(key)
     if cached is not None and (time.monotonic() - cached[0]) < _LIVE_TTL_SECONDS:
         return cached[1]
-    if not _lock.acquire(blocking=False):
+    if not _live_lock.acquire(blocking=False):
         if cached is not None:
             return {**cached[1], "stale": True}
         return {"computing": True}
@@ -331,7 +325,7 @@ def catchup_live_endpoint():
         _live_memo[key] = (time.monotonic(), response)
         return response
     finally:
-        _lock.release()
+        _live_lock.release()
 
 
 @router.post("/catchup/run")

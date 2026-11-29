@@ -631,7 +631,10 @@ def test_step_state_precedence(db):
         with _patch_state({b1: _state_with({"faces": {"state": s1}}),
                            b2: _state_with({"faces": {"state": s2}})}), _no_advance():
             return _step(_run(db), "faces")["state"]
-    assert agg("blocked", "waiting") == "waiting"
+    # blocked outranks waiting, as in a single batch: a failure is never
+    # buried behind a dependency that may itself never finish.
+    assert agg("blocked", "waiting") == "blocked"
+    assert agg("blocked", "needs_queue") == "needs_queue"
     assert agg("waiting", "needs_queue") == "needs_queue"
     assert agg("needs_queue", "queued") == "queued"
     assert agg("queued", "running") == "running"

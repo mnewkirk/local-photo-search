@@ -375,10 +375,11 @@ def _one_batch(db, cand, *, apply, runners, body, needed, settled, failures,
 # on the sweep banner): what the Catch-up card's diagram draws.
 _DIAGRAM_STEPS = tuple(s for s in batch_state.STEP_ORDER if s != "ingest")
 
-# Not the per-batch precedence: across many batches the card leads with what
-# is moving, then what still needs a click, then what waits, and reads
-# `blocked` only when nothing else is left unfinished.
-_AGG_PRECEDENCE = ("running", "queued", "needs_queue", "waiting", "blocked")
+# Across many batches the card leads with what is moving, then what still
+# needs a click; `blocked` outranks `waiting` as in a single batch
+# (batch_state._worker_step), so a failure is never buried behind a
+# dependency that may itself never finish.
+_AGG_PRECEDENCE = ("running", "queued", "needs_queue", "blocked", "waiting")
 
 
 def _settled_contribution(prior: dict) -> dict:

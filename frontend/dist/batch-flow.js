@@ -220,9 +220,14 @@
   /**
    * The cron's aggregated steps with `GET /api/batches/catchup/live` laid
    * over the worker-pass nodes. Only when `live.live === true`; NAS steps are
-   * never touched. done = total - remaining, eligible = total; state reads
-   * `running` while a claim is live, `completed` once nothing remains, and
-   * otherwise keeps the cron's state. Returns new objects (no mutation).
+   * never touched. The server counts each pass exactly as a batch card does
+   * (batch_state.worker_pass_counts), so done / eligible / failed are used
+   * as-is. State, in the batch card's order:
+   *   running (a live claim) > completed (done == total) >
+   *   blocked (stuck && failed > 0) >
+   *   gated (eligible < total): the cron's state, never completed -> waiting >
+   *   the cron's state, never completed -> needs_queue.
+   * Returns new objects (no mutation).
    */
   function applyLiveOverlay(steps, live) {
     var list = steps || [];
@@ -231,10 +236,19 @@
       var p = s && WORKER_PASSES.indexOf(s.step) !== -1 ? live.passes[s.step] : null;
       if (!p) return s;
       var total = p.total || 0;
+      var eligible = p.eligible || 0;
+      var done = p.done || 0;
+      var failed = p.failed || 0;
       var remaining = p.remaining || 0;
-      var state = p.running ? 'running' : (remaining === 0 ? 'completed' : s.state);
+      var stuck = p.stuck != null ? !!p.stuck : remaining === 0;
+      var state;
+      if (p.running) state = 'running';
+      else if (done === total) state = 'completed';
+      else if (stuck && failed > 0) state = 'blocked';
+      else if (eligible < total) state = s.state === 'completed' ? 'waiting' : s.state;
+      else state = s.state === 'completed' ? 'needs_queue' : s.state;
       return Object.assign({}, s, {
-        state: state, done: Math.max(0, total - remaining), eligible: total,
+        state: state, done: done, eligible: eligible, failed: failed,
         total: total, remaining: remaining,
       });
     });

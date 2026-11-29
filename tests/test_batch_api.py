@@ -30,6 +30,9 @@ def _reset_batch_cache():
     yield
     if batch_api._lock.locked():
         batch_api._lock.release()
+    live_lock = getattr(batch_api, "_live_lock", None)
+    if live_lock is not None and live_lock.locked():
+        live_lock.release()
     batch_api._reset_cache()
 
 
@@ -703,22 +706,22 @@ class TestCatchupLive:
         ingest_batches.start_catchup_run(db, ["clip"], "test")
         monkeypatch.setattr(batch_api, "_live_counts",
                             lambda *a, **k: pytest.fail("waited on the lock"))
-        assert batch_api._lock.acquire(blocking=False)
+        assert batch_api._live_lock.acquire(blocking=False)
         try:
             assert client.get("/api/batches/catchup/live").json() == {"computing": True}
         finally:
-            batch_api._lock.release()
+            batch_api._live_lock.release()
 
     def test_lock_held_serves_stale_memo(self, client, db, monkeypatch):
         _make_batch(db)
         ingest_batches.start_catchup_run(db, ["clip"], "test")
         first = client.get("/api/batches/catchup/live").json()
         monkeypatch.setattr(batch_api, "_LIVE_TTL_SECONDS", -1)
-        assert batch_api._lock.acquire(blocking=False)
+        assert batch_api._live_lock.acquire(blocking=False)
         try:
             stale = client.get("/api/batches/catchup/live").json()
         finally:
-            batch_api._lock.release()
+            batch_api._live_lock.release()
         assert stale["stale"] is True and stale["passes"] == first["passes"]
 
     def test_proxied_in_replica_mode(self, client, db, monkeypatch):
@@ -739,3 +742,87 @@ def test_request_intent_live_rule():
     from photosearch.request_intent import infer_intent
     assert (infer_intent("GET", "/api/batches/catchup/live", "")
             == "Load live catch-up worker progress")
+
+
+# =========================================================================
+# /catchup/live counts a pass exactly like a batch card (fix round 1)
+# =========================================================================
+
+class TestCatchupLiveCountsLikeABatchCard:
+    @staticmethod
+    def _live(client):
+        return client.get("/api/batches/catchup/live").json()["passes"]
+
+    @staticmethod
+    def _card(db, batch_id, step):
+        from photosearch.batch_state import batch_state
+        return next(r for r in batch_state(db, batch_id)["steps"] if r["step"] == step)
+
+    def _assert_same(self, live, card):
+        for k in ("eligible", "remaining", "failed", "done", "total"):
+            assert live[k] == card[k], (k, live, card)
+
+    def test_exhausted_attempt_photo_is_failed_not_done(self, client, db):
+        from photosearch.db import MAX_PROCESS_ATTEMPTS
+        batch_id, ids = _make_batch(db, count=3)
+        db.conn.execute(
+            "INSERT INTO worker_processed (photo_id, pass_type, attempts) VALUES (?, 'clip', ?)",
+            (ids[0], MAX_PROCESS_ATTEMPTS))
+        db.conn.commit()
+        ingest_batches.start_catchup_run(db, ["clip"], "test")
+        clip = self._live(client)["clip"]
+        assert clip["failed"] == 1 and clip["done"] == 0 and clip["remaining"] == 2
+        self._assert_same(clip, self._card(db, batch_id, "clip"))
+
+    def test_gated_pass_counts_only_described_photos(self, client, db):
+        batch_id, ids = _make_batch(db, count=3)
+        db.conn.execute("UPDATE photos SET description = 'a dog' WHERE id = ?", (ids[0],))
+        db.conn.commit()
+        ingest_batches.start_catchup_run(db, ["keywords"], "test")
+        kw = self._live(client)["keywords"]
+        assert kw["total"] == 3 and kw["eligible"] == 1 and kw["done"] == 0
+        self._assert_same(kw, self._card(db, batch_id, "keywords"))
+
+    def test_unprobed_video_is_not_done_for_video_scan(self, client, db):
+        batch_id, _ = _make_batch(db, count=1)
+        db.add_photo(filepath=f"{_DIR}/clip.mp4", filename="clip.mp4",
+                     media_type="video", date_taken="2090-01-01T11:00:00")
+        ingest_batches.register_batch(db, _DIR)
+        ingest_batches.start_catchup_run(db, ["video-scan"], "test")
+        vs = self._live(client)["video-scan"]
+        assert vs["total"] == 1 and vs["eligible"] == 0 and vs["done"] == 0
+        self._assert_same(vs, self._card(db, batch_id, "video-scan"))
+
+    def test_faces_empty_output_counts_as_done(self, client, db):
+        from photosearch.db import MAX_PROCESS_ATTEMPTS
+        batch_id, ids = _make_batch(db, count=2)
+        db.conn.execute(
+            "INSERT INTO worker_processed (photo_id, pass_type, attempts) VALUES (?, 'faces', ?)",
+            (ids[0], MAX_PROCESS_ATTEMPTS))
+        db.conn.commit()
+        ingest_batches.start_catchup_run(db, ["faces"], "test")
+        faces = self._live(client)["faces"]
+        assert faces["failed"] == 0 and faces["done"] == 1
+        self._assert_same(faces, self._card(db, batch_id, "faces"))
+
+    def test_live_has_its_own_lock(self, client, db):
+        _make_batch(db)
+        ingest_batches.start_catchup_run(db, ["clip"], "test")
+        assert batch_api._lock.acquire(blocking=False)   # a per-batch derivation
+        try:
+            data = client.get("/api/batches/catchup/live").json()
+        finally:
+            batch_api._lock.release()
+        assert data["live"] is True and "clip" in data["passes"]
+        assert batch_api._live_lock is not batch_api._lock
+
+    def test_memo_of_an_older_run_is_evicted(self, client, db):
+        _make_batch(db)
+        old = ingest_batches.start_catchup_run(db, ["clip"], "test")
+        client.get("/api/batches/catchup/live")
+        ingest_batches.end_catchup_run(db, old["run_id"], "done")
+        ingest_batches.start_catchup_run(db, ["clip"], "test")
+        client.get("/api/batches/catchup/live")
+        assert [k[1] for k in batch_api._live_memo] != [old["run_id"]]
+        assert all(k[1] != old["run_id"] for k in batch_api._live_memo)
+        assert len(batch_api._live_memo) == 1

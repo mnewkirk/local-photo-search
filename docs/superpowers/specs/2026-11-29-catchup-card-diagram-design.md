@@ -20,19 +20,19 @@ The Catch-up card on `/batches` shows two summary lines. The owner wants it "as 
 - `steps`: one entry per step in `STEP_ORDER` except `ingest`, each `{"step", "kind": "worker"|"nas", "state", "done", "eligible", "failed", "waiting_on", "batches": {"completed": n, "running": n, ...}, "batches_total": n}`.
   - Worker steps sum photo counts (`done`, `eligible`, `failed`) across batches.
   - NAS steps count batches: `done` = batches where the step is `completed`, `eligible` = candidate batches, `unit: "batches"`.
-  - Aggregate state: all completed → `completed`; else first present of `running`, `queued`, `needs_queue`, `waiting` (with the most common `waiting_on`), `blocked`.
+  - Aggregate state: all completed → `completed`; else first present of `running`, `queued`, `needs_queue`, `blocked`, `waiting` (with the most common `waiting_on`). `blocked` outranks `waiting` as in a single batch, so a failure is never buried (owner ruling 2026-11-29).
 - Settled-skipped batches contribute as completed. When a batch settles, store its compact per-step counts in `settled[id]["steps"] = {step: [done, eligible, failed]}` so a skip can add them. A settled entry without `steps` (written by `001812f`) counts as completed with zeros until its next recheck.
 - `blocked_batches`: `[{"batch_id", "directory", "steps": [blocked step names]}]`.
 - `GET /api/batches/catchup` keeps stripping `settled`/`failures`; `steps` and `blocked_batches` pass through.
 
 **2. Live worker overlay.** `GET /api/batches/catchup/live` (NAS-authoritative, proxied in replica mode via `batch_api._proxy`, intent rule `"Load live catch-up worker progress"`):
 - When no catch-up run is live → `{"live": false}`, no counting.
-- Otherwise → `{"live": true, "computed_at", "passes": {pass: {"total", "remaining", "running": bool}}}` for the passes in the live run's `passes`, using the same scoped counts `/api/worker/status` uses (`worker_api._count_scoped` over `catchup_photo_ids`, pass media via `db.PASS_MEDIA` as `batch_state._worker_step` does) and `worker_claims` for `running`.
+- Otherwise → `{"live": true, "computed_at", "passes": {pass: {"total", "eligible", "remaining", "failed", "done", "stuck", "running": bool}}}` counted by `batch_state.worker_pass_counts`, the helper a batch card's worker step uses (fix round 1) for the passes in the live run's `passes`, using the same scoped counts `/api/worker/status` uses (`worker_api._count_scoped` over `catchup_photo_ids`, pass media via `db.PASS_MEDIA` as `batch_state._worker_step` does) and `worker_claims` for `running`.
 - Memoised for 45 s with a non-blocking lock (the `batch_api` pattern: never wait; return the stale memo or `{"computing": true}`).
 
 **3. Card (`frontend/dist/batches.html`).**
 - Header: `Catch-up — {candidates} batches · {ready} ready` + state pill (`Catch-up running` / `Nothing to catch up`) + the existing Catch up button and workers select.
-- Body: `Flow` with the aggregated steps and the shared `Legend`. Worker-pass nodes use the live overlay when `live: true` (`done = total - remaining`, `eligible = total`, state `running` if `running` else keep the cron's state unless `remaining == 0` → `completed`).
+- Body: `Flow` with the aggregated steps and the shared `Legend`. Worker-pass nodes use the live overlay when `live: true` (the returned `done`/`eligible`/`failed` as-is; state: `running` if `running` > `completed` when `done == total` > `blocked` when `stuck && failed > 0` > gated (`eligible < total`) keeps the cron's state, never `completed` (reads `waiting`) > the cron's state, never `completed`). Fix round 1: was `done = total - remaining`, which counted exhausted photos as done.
 - NAS-step captions read `{done} / {eligible} batches`: add optional `step.unit` support to `BF.stepCaption` in `batch-flow.js` (suffix on the `done / eligible` form only; existing captions unchanged; jest-pinned).
 - Footer: `Last NAS check {ago} · next check in ~{mins} min`, the last run's `errors`/`failed_out` if non-zero, and `{n} blocked batches ▸` which expands a list of directories + blocked steps; clicking one selects that batch in the page (existing selection handler).
 - Keep the existing summary line, card notes and errors. Poll the status every 30 s (as now) and the live overlay every 60 s only while `run` is live, both with `PS.poll` returning their fetch chains.

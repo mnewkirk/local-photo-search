@@ -876,25 +876,67 @@ describe('applyLiveOverlay', () => {
     expect(BF.applyLiveOverlay(steps(), { computing: true })).toEqual(steps());
   });
 
-  test('worker passes take live counts and state', () => {
+  // Live entries in the shape GET /api/batches/catchup/live returns —
+  // counted by batch_state.worker_pass_counts, like a batch card.
+  const p = (o) => Object.assign({ total: 100, eligible: 100, remaining: 0,
+    failed: 0, done: 0, stuck: false, running: false }, o);
+
+  test('worker passes take the returned done / eligible / failed as-is', () => {
     const out = BF.applyLiveOverlay(steps(), { live: true, passes: {
-      clip: { total: 120, remaining: 20, running: true },
-      faces: { total: 120, remaining: 0, running: false },
-      describe: { total: 50, remaining: 50, running: false },
-      stacking: { total: 9, remaining: 0, running: false },
+      clip: p({ total: 120, eligible: 120, remaining: 20, done: 98, failed: 2, running: true }),
+      stacking: p({ done: 9 }),
     } });
-    expect(out[0]).toMatchObject({ state: 'running', done: 100, eligible: 120,
+    expect(out[0]).toMatchObject({ state: 'running', done: 98, eligible: 120,
       total: 120, remaining: 20, failed: 2 });
-    expect(out[1]).toMatchObject({ state: 'completed', done: 120, eligible: 120 });
-    expect(out[2]).toMatchObject({ state: 'waiting', done: 0, eligible: 50 });
     // a NAS step is never overlaid
     expect(out[3]).toEqual(steps()[3]);
+  });
+
+  test('completed only when done == total', () => {
+    const out = BF.applyLiveOverlay(steps(), { live: true, passes: {
+      faces: p({ done: 100 }) } });
+    expect(out[1].state).toBe('completed');
+  });
+
+  test('an exhausted photo reads blocked, not completed', () => {
+    const out = BF.applyLiveOverlay(steps(), { live: true, passes: {
+      faces: p({ done: 99, failed: 1, stuck: true }) } });
+    expect(out[1]).toMatchObject({ state: 'blocked', done: 99, failed: 1 });
+  });
+
+  test('a gated pass with undescribed photos never reads completed', () => {
+    const cronDone = [step('keywords', 'completed', { done: 50, eligible: 50 })];
+    const out = BF.applyLiveOverlay(cronDone, { live: true, passes: {
+      keywords: p({ total: 120, eligible: 50, done: 50, remaining: 0 }) } });
+    expect(out[0]).toMatchObject({ state: 'waiting', done: 50, eligible: 50 });
+    // ...and a gated pass keeps a non-completed cron state
+    const out2 = BF.applyLiveOverlay(steps(), { live: true, passes: {
+      describe: p({ total: 50, eligible: 0, done: 0, remaining: 0 }) } });
+    expect(out2[2]).toMatchObject({ state: 'waiting', waiting_on: 'clip' });
+  });
+
+  test('an unprobed video does not read done for video-scan', () => {
+    const cron = [step('video-scan', 'waiting', { waiting_on: 'video-probe' })];
+    const out = BF.applyLiveOverlay(cron, { live: true, passes: {
+      'video-scan': p({ total: 1, eligible: 0, done: 0, remaining: 0 }) } });
+    expect(out[0]).toMatchObject({ state: 'waiting', done: 0, eligible: 0 });
+  });
+
+  test('a stale completed cron state gives way when work remains', () => {
+    const cron = [step('clip', 'completed', { done: 100, eligible: 100 })];
+    const out = BF.applyLiveOverlay(cron, { live: true, passes: {
+      clip: p({ total: 110, eligible: 110, done: 100, remaining: 10 }) } });
+    expect(out[0].state).toBe('needs_queue');
+    // a non-completed cron state is kept
+    const out2 = BF.applyLiveOverlay(steps(), { live: true, passes: {
+      clip: p({ total: 110, eligible: 110, done: 50, remaining: 60 }) } });
+    expect(out2[0].state).toBe('needs_queue');
   });
 
   test('does not mutate its input', () => {
     const input = steps();
     BF.applyLiveOverlay(input, { live: true, passes: {
-      clip: { total: 1, remaining: 0, running: false } } });
+      clip: { total: 1, eligible: 1, remaining: 0, failed: 0, done: 1, running: false } } });
     expect(input).toEqual(steps());
   });
 });
