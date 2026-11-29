@@ -156,6 +156,16 @@
     }
     .pill.ready     { background: rgba(74,222,128,0.16); color: var(--green); }
     .pill.dismissed { background: rgba(136,136,136,0.16); color: #aaa; }
+    .pill.live      { background: rgba(96,165,250,0.16); color: #60a5fa; }
+    /* Catch-up card footer: the blocked-batches toggle and its list. */
+    .link-btn {
+      background: none; border: none; padding: 0; color: var(--text-muted);
+      font: inherit; font-size: 13px; cursor: pointer; text-decoration: underline;
+    }
+    .link-btn:hover { color: var(--text); }
+    .blocked-batches { margin: 6px 0 0 0; padding-left: 18px; font-size: 13px; }
+    .blocked-batches li { margin: 2px 0; }
+    .blocked-batches .card-head-dir { margin-right: 6px; }
 
     /* ---------------------------------------------------------------- */
     /* Headline + steps progress                                         */
@@ -715,33 +725,43 @@
     }
 
     function CatchupCard(props) {
+      // Whether the blocked-batches list under the footer is expanded.
+      var _ob = useState(false);  var openBlocked = _ob[0];  var setOpenBlocked = _ob[1];
       var d = props.data;
       if (!d && !props.err) return null;
       var st = d && d.status;
       var candidates = d ? (d.candidates || 0) : 0;
       var live = !!(d && d.run);
       var disabled = props.busy || !d || live || candidates === 0;
-      var label = !d ? 'Catch up' : live ? 'Catch-up running'
-        : candidates === 0 ? 'Nothing to catch up' : 'Catch up';
+      var pill = !d ? null : live ? 'Catch-up running'
+        : candidates === 0 ? 'Nothing to catch up' : null;
       var line2;
       if (!d) {
         line2 = null;
       } else if (st) {
         line2 = st.ready + ' of ' + candidates + ' unfinished batches ready · '
           + st.needs_fleet + ' need a fleet · ' + st.waiting + ' waiting on workers · '
-          + st.blocked + ' blocked'
-          + (st.errors ? ' · ' + st.errors + ' errors' : '')
-          + (st.failed_out ? ' · ' + st.failed_out + ' gave up' : '');
+          + st.blocked + ' blocked';
       } else {
         line2 = candidates + ' unfinished batches · not checked yet';
       }
+      // The cron's per-step totals, with the live worker counts laid over the
+      // worker passes while a catch-up run is live.
+      var steps = BF.applyLiveOverlay((st && st.steps) || [], live ? props.live : null);
+      var blocked = (st && st.blocked_batches) || [];
+      var lastRun = st ? [
+        st.errors ? st.errors + ' errors' : null,
+        st.failed_out ? st.failed_out + ' gave up' : null,
+      ].filter(Boolean).join(' · ') : '';
       return e('div', { className: 'card' },
         e('div', { className: 'card-head' },
-          e('h2', null, 'Catch-up'),
-          e('span', { className: 'actions' },
+          e('h2', null, 'Catch-up — ' + candidates + ' batches · '
+            + (st ? (st.ready || 0) : 0) + ' ready'),
+          pill ? e('span', { className: 'pill' + (live ? ' live' : ' ready') }, pill) : null,
+          e('span', { className: 'actions', style: { marginTop: 0, marginLeft: 'auto' } },
             e('button', {
               className: 'btn primary', disabled: disabled, onClick: props.onLaunch,
-            }, label),
+            }, 'Catch up'),
             e('label', { className: 'worker-count' },
               'workers:',
               e('select', {
@@ -752,9 +772,30 @@
                 return e('option', { key: n, value: n }, n);
               }))))),
         line2 ? e('div', { className: 'muted' }, line2) : null,
+        steps.length ? e('div', null,
+          // A blocked worker node's "Show blocked" opens the blocked-batches
+          // list: the per-photo panel is scoped to one batch.
+          e(Flow, { steps: steps, onInspect: function () { setOpenBlocked(true); } }),
+          e(Legend, null)) : null,
         st ? e('div', { className: 'muted' },
-          'Last checked ' + agoText(st.checked_at)
-          + ' · next check in ~' + minsToNextCheck() + ' min') : null,
+          'Last NAS check ' + agoText(st.checked_at)
+          + ' · next check in ~' + minsToNextCheck() + ' min'
+          + (lastRun ? ' · ' + lastRun : '')) : null,
+        blocked.length ? e('div', { className: 'muted' },
+          e('button', {
+            className: 'link-btn',
+            onClick: function () { setOpenBlocked(!openBlocked); },
+          }, blocked.length + ' blocked batches ' + (openBlocked ? '▾' : '▸')),
+          openBlocked ? e('ul', { className: 'blocked-batches' },
+            blocked.map(function (b) {
+              return e('li', { key: b.batch_id },
+                e('button', {
+                  className: 'link-btn',
+                  title: 'Show this batch in the Flow card',
+                  onClick: function () { props.onSelectBatch(b.batch_id); },
+                }, e('span', { className: 'card-head-dir' }, b.directory)),
+                (b.steps || []).map(BF.stepLabel).join(', '));
+            })) : null) : null,
         d && d.list_limit && candidates > d.list_limit
           ? e('div', { className: 'muted' },
               'Showing the newest ' + d.list_limit + '; catch-up covers all '
@@ -813,6 +854,28 @@
           });
       }
       useEffect(function () { return PS.poll(loadCatchup, 30000); }, []);
+
+      // The live worker overlay, polled only while a catch-up run is live.
+      var _cl = useState(null);         var catchupLive = _cl[0]; var setCatchupLive = _cl[1];
+      var liveRunId = (catchup && catchup.run && catchup.run.run_id) || null;
+      function loadCatchupLive(signal) {
+        var opts = signal ? { signal: signal } : undefined;
+        return fetch('/api/batches/catchup/live', opts)
+          .then(jsonOrThrow)
+          .then(function (d) {
+            // {computing: true}: the server is busy — keep the last overlay.
+            if (d && d.computing) return;
+            setCatchupLive(d);
+          })
+          .catch(function (ex) {
+            if (ex && ex.name === 'AbortError') return;
+            setCatchupLive(null);   // fall back to the cron's totals
+          });
+      }
+      useEffect(function () {
+        if (!liveRunId) { setCatchupLive(null); return undefined; }
+        return PS.poll(loadCatchupLive, 60000);
+      }, [liveRunId]);
 
       function launchCatchup() {
         setCatchupBusy(true);
@@ -1074,7 +1137,8 @@
             + 'and whether each step is running, queued, waiting or needs launching.'),
           e(SweepBanner, { sweep: list && list.sweep }),
           e(CatchupCard, {
-            data: catchup, err: launchErr || pollErr, note: launchNote, busy: catchupBusy,
+            data: catchup, live: catchupLive, onSelectBatch: select,
+            err: launchErr || pollErr, note: launchNote, busy: catchupBusy,
             workerCount: workerCount, onWorkerCount: setWorkerCount,
             onLaunch: launchCatchup,
           }),

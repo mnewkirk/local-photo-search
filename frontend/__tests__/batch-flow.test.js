@@ -836,3 +836,65 @@ describe('the "N passes" copy counts the launch set', () => {
     expect(BF.summarize(s).headline).toBe('Launch the worker fleet for 10 passes');
   });
 });
+
+// =========================================================================
+// Catch-up card: NAS-step unit + live worker overlay
+// =========================================================================
+
+describe('stepCaption with a unit', () => {
+  test('suffixes the done / eligible form', () => {
+    expect(BF.stepCaption(step('stacking', 'running',
+      { done: 3, eligible: 155, unit: 'batches' }))).toBe('3 / 155 batches');
+    expect(BF.stepCaption(step('match_faces', 'needs_queue',
+      { done: 1200, eligible: 1500, unit: 'batches' }))).toBe('1,200 / 1,500 batches');
+  });
+
+  test('other forms are unchanged', () => {
+    expect(BF.stepCaption(step('stacking', 'completed',
+      { done: 155, eligible: 155, unit: 'batches' }))).toBe('155 done');
+    expect(BF.stepCaption(step('stacking', 'waiting',
+      { waiting_on: 'clip', unit: 'batches' }))).toBe('waiting on clip');
+  });
+
+  test('no unit keeps the bare form', () => {
+    expect(BF.stepCaption(step('describe', 'running',
+      { done: 1, eligible: 2 }))).toBe('1 / 2');
+  });
+});
+
+describe('applyLiveOverlay', () => {
+  const steps = () => [
+    step('clip', 'needs_queue', { done: 10, eligible: 100, failed: 2 }),
+    step('faces', 'queued', { done: 0, eligible: 100 }),
+    step('describe', 'waiting', { done: 0, eligible: 0, waiting_on: 'clip' }),
+    step('stacking', 'waiting', { done: 0, eligible: 4, unit: 'batches' }),
+  ];
+
+  test('no overlay unless live is true', () => {
+    expect(BF.applyLiveOverlay(steps(), null)).toEqual(steps());
+    expect(BF.applyLiveOverlay(steps(), { live: false })).toEqual(steps());
+    expect(BF.applyLiveOverlay(steps(), { computing: true })).toEqual(steps());
+  });
+
+  test('worker passes take live counts and state', () => {
+    const out = BF.applyLiveOverlay(steps(), { live: true, passes: {
+      clip: { total: 120, remaining: 20, running: true },
+      faces: { total: 120, remaining: 0, running: false },
+      describe: { total: 50, remaining: 50, running: false },
+      stacking: { total: 9, remaining: 0, running: false },
+    } });
+    expect(out[0]).toMatchObject({ state: 'running', done: 100, eligible: 120,
+      total: 120, remaining: 20, failed: 2 });
+    expect(out[1]).toMatchObject({ state: 'completed', done: 120, eligible: 120 });
+    expect(out[2]).toMatchObject({ state: 'waiting', done: 0, eligible: 50 });
+    // a NAS step is never overlaid
+    expect(out[3]).toEqual(steps()[3]);
+  });
+
+  test('does not mutate its input', () => {
+    const input = steps();
+    BF.applyLiveOverlay(input, { live: true, passes: {
+      clip: { total: 1, remaining: 0, running: false } } });
+    expect(input).toEqual(steps());
+  });
+});

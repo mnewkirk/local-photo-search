@@ -203,11 +203,41 @@
       return step.detail ? doneText + ' · ' + step.detail : doneText;
     }
 
-    var base = fmt(step.done) + ' / ' + fmt(step.eligible);
+    // `unit` (the Catch-up card's NAS steps count batches, not photos) is a
+    // suffix on this form only.
+    var base = fmt(step.done) + ' / ' + fmt(step.eligible)
+      + (step.unit ? ' ' + step.unit : '');
     var extra = [];
     if (step.detail === 'stalled') extra.push('stalled');
     if (step.failed > 0) extra.push(fmt(step.failed) + ' failed');
     return extra.length ? base + ' · ' + extra.join(' · ') : base;
+  }
+
+  // ---------------------------------------------------------------------
+  // applyLiveOverlay — the Catch-up card's live worker counts
+  // ---------------------------------------------------------------------
+
+  /**
+   * The cron's aggregated steps with `GET /api/batches/catchup/live` laid
+   * over the worker-pass nodes. Only when `live.live === true`; NAS steps are
+   * never touched. done = total - remaining, eligible = total; state reads
+   * `running` while a claim is live, `completed` once nothing remains, and
+   * otherwise keeps the cron's state. Returns new objects (no mutation).
+   */
+  function applyLiveOverlay(steps, live) {
+    var list = steps || [];
+    if (!live || live.live !== true || !live.passes) return list;
+    return list.map(function (s) {
+      var p = s && WORKER_PASSES.indexOf(s.step) !== -1 ? live.passes[s.step] : null;
+      if (!p) return s;
+      var total = p.total || 0;
+      var remaining = p.remaining || 0;
+      var state = p.running ? 'running' : (remaining === 0 ? 'completed' : s.state);
+      return Object.assign({}, s, {
+        state: state, done: Math.max(0, total - remaining), eligible: total,
+        total: total, remaining: remaining,
+      });
+    });
   }
 
   // ---------------------------------------------------------------------
@@ -605,6 +635,7 @@
     summarize: summarize,
     sweepLine: sweepLine,
     stepCaption: stepCaption,
+    applyLiveOverlay: applyLiveOverlay,
     stepLabel: stepLabel,
     dayOf: dayOf,
     fmt: fmt,

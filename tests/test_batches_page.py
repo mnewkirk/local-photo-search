@@ -67,3 +67,26 @@ def test_catchup_launch_reports_kick_only_and_kick_failure(client):
     assert "No worker passes needed — ran the NAS advance only." in html
     assert "NAS advance not started: " in html
     assert "fleet === null" in html and "kick.started === false" in html
+
+
+def _catchup_card_src(html):
+    start = html.index("function CatchupCard(")
+    return html[start:html.index("// Page\n", start)]
+
+
+def test_catchup_card_draws_the_aggregated_flow(client):
+    card = _catchup_card_src(_page(client))
+    assert "e(Flow," in card and "e(Legend," in card
+    assert "BF.applyLiveOverlay(" in card
+    assert "'Catch-up — '" in card and "' batches · '" in card and "' ready'" in card
+    assert "Last NAS check " in card
+    assert "' blocked batches '" in card and "▸" in card
+    assert "onSelectBatch(" in card
+
+
+def test_catchup_live_overlay_polls_with_ps_poll(client):
+    html = _page(client)
+    assert "/api/batches/catchup/live" in html
+    assert "PS.poll(loadCatchupLive, 60000)" in html
+    assert "return fetch('/api/batches/catchup/live'" in html
+    assert "onSelectBatch: select" in html
