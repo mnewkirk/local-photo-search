@@ -247,6 +247,18 @@ Read when you need a route's path, parameters or response shape.
   `run-workers.sh --native` scoped to the batch's directory for exactly the
   worker passes it still needs (`batch_state.fleet_launch_passes`). 409 if a
   pass already reads `queued`/`running` for the batch.
+- `GET /api/batches/catchup` — catch-up summary: `candidates` (not dismissed,
+  not reviewed), the last `status` (`checked_at`, `passes_needed`, counts),
+  the live `run` marker or null, `list_limit`.
+- `POST /api/batches/catchup/run` — `{passes, launched_from}`; writes the run
+  marker. 409 while one is live, 400 on an unknown pass.
+- `POST /api/batches/catchup/end` — `{reason}`; ends the live marker.
+- `POST /api/admin/batch-catchup` — `{count}`; one `--catchup` fleet over every
+  unfinished batch (marker first, then launch), then kicks the NAS advance.
+  400 nothing to catch up / no `run-workers.sh`; 409 if a marker or `ui` fleet
+  is live. Returns `{fleet, run, passes, kick}`.
+- `POST /api/admin/batch-catchup-kick` — start `batch-catchup --apply` on the
+  authoritative host, detached. Never raises (`{started, reason}`).
 - In replica mode (`PHOTOSEARCH_NAS_URL` set), every `/api/batches/*` route
   proxies to the NAS with no local fallback (502 if unreachable).
 

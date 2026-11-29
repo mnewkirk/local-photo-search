@@ -243,6 +243,12 @@ auto-resolved to the Windows-host gateway). Same command works on every
 machine. Override with `--native` / `--docker`; point at a non-default Ollama
 with `--ollama-host URL`. `--status` / `--logs` / `--stop` work in both modes.
 
+Batch catch-up flags: `--catchup` scopes the fleet to every photo in an
+unfinished ingest batch (resolved server-side; exclusive with `-d`/`--collection`,
+the filter flags and `--force`). `--print-scope` prints `FILTERS_JSON=` and
+`WORKER_CMD=` and exits without launching. `--alive` exits 0 if any worker of
+the named fleet is still running, 1 otherwise (pair with `--name`).
+
 #### Docker mode (default on Mac/Linux)
 
 Running workers bare-metal on macOS causes PyTorch's MPS (Metal) allocator to leak

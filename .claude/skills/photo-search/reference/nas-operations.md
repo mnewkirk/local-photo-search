@@ -378,6 +378,26 @@ crontab /tmp/mycron && rm /tmp/mycron
 Firmware-proof fallback (keep it root-owned, just drop the password prompt):
 `echo 'cantimatt ALL=(ALL) NOPASSWD: /usr/bin/crontab' | sudo tee /etc/sudoers.d/crontab-nopasswd && sudo chmod 440 /etc/sudoers.d/crontab-nopasswd`.
 
+#### Batch catch-up cron
+
+`batch-catchup --apply` advances the NAS steps of every unfinished ingest batch
+(see `docs/superpowers/specs/2026-11-28-batch-catchup-design.md`). It runs every
+30 minutes, writes the status row `/batches` reads, and is idle when nothing is
+runnable. A dry run (no `--apply`) opens the DB read-only, writes nothing and
+takes no lock. It yields to an ingest sweep and is serialized by `flock` on the
+cron side and by `.batch-catchup.lock` beside the DB.
+
+```cron
+*/30 * * * * cd /volume1/docker/photosearch && flock -n /tmp/batch-catchup.lock docker compose -f docker-compose.nas.yml run --rm --no-deps photosearch batch-catchup --apply >> /var/log/batch-catchup.log 2>&1
+```
+
+`/etc/logrotate.d/batch-catchup`: weekly, rotate 4, compress, missingok,
+notifempty, copytruncate.
+
+`batch-advance --apply` now refuses while a catch-up advance holds the lock
+(`.batch-catchup.lock`); retry in a few minutes. The Catch up button on
+`/batches` kicks the same command after launching the fleet.
+
 <!-- moved verbatim from SKILL.md (line 1264) on 2026-10-19 -->
 ### Scheduling + replica-mode maintenance (2026-07-17)
 

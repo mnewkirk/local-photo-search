@@ -18,7 +18,7 @@ Read when you need table/column details or how search uses the v34 indexes.
 > proxies — see "Video" below and CLAUDE.md "## Video"; v40 `photo_audit`, the
 > per-photo change log, `docs/notes/audit.md`; v41 `description_subjects`; v42
 > `persons.gender` / `birth_year` / `birth_year_approx`; v44 `batch_catchup_runs` + `batch_catchup_status`). `SCHEMA_VERSION` in
-> `db.py` is the source of truth — currently **42**. See CLAUDE.md for the
+> `db.py` is the source of truth — currently **44**. See CLAUDE.md for the
 > aesthetics + folder + ingest-batch + face-exclusion details.
 
 The database file is `photo_index.db` (not `photos.db`). Key tables:
