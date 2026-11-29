@@ -1270,6 +1270,7 @@ class TestBlockedPhotos:
         assert [p["photo_id"] for p in d["photos"]] == sorted(ids[:2])
         p0, p1 = d["photos"]
         assert p0 == {"photo_id": ids[0], "filename": "img000.jpg",
+                      "folder": p0["folder"],
                       "attempts": MAX_PROCESS_ATTEMPTS,
                       "last_error": "worker: vocabulary recitation"}
         assert p1["attempts"] == MAX_PROCESS_ATTEMPTS + 1

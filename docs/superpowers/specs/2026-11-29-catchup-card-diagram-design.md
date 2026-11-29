@@ -37,6 +37,10 @@ The Catch-up card on `/batches` shows two summary lines. The owner wants it "as 
 - Footer: `Last NAS check {ago} · next check in ~{mins} min`, the last run's `errors`/`failed_out` if non-zero, and `{n} blocked batches ▸` which expands a list of directories + blocked steps; clicking one selects that batch in the page (existing selection handler).
 - Keep the existing summary line, card notes and errors. Poll the status every 30 s (as now) and the live overlay every 60 s only while `run` is live, both with `PS.poll` returning their fetch chains.
 
+## Blocked re-run from the card (owner ruling 2026-11-29)
+
+A blocked worker node's "Show blocked (N)" opens the batch card's `BlockedPanel` in catch-up mode: every blocked photo for that step across all candidate batches (`GET /api/batches/catchup/blocked`), each tile labelled with its folder. Run now / Queue for fleet as on a batch card; afterwards the panel invalidates each touched batch and kicks a catch-up check so the card and the unblocked NAS steps (normalize aesthetics) update within about a minute. Chosen over "open each batch's panel from the list" (one panel per step instead of 12 batches).
+
 ## Non-goals
 
 No per-batch advance log stream on the card; no change to any batch's own card; no new worker or NAS step behaviour.

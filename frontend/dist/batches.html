@@ -532,11 +532,14 @@
     // BlockedPanel — review + re-run the photos stuck on one blocked step
     //
     // Opened from a node's "Show blocked (N)" button (BF.canInspectBlocked).
+    // `props.catchup`: the Catch-up card's panel — every blocked photo for the
+    // step across all catch-up batches, each tile labelled with its folder.
     // Fetches with a plain fetch, not PS.poll: this is operator-opened — one
     // click, one read — not an ambient background poll.
     // ---------------------------------------------------------------------
     function BlockedPanel(props) {
       var batchId = props.batchId;
+      var catchup = !!props.catchup;
       var step = props.step;
       var onClose = props.onClose;
       var onSettled = props.onSettled;
@@ -549,7 +552,8 @@
       var _mi = useState(-1);       var modalIdx = _mi[0]; var setModalIdx = _mi[1];
 
       function load() {
-        return fetch('/api/batches/' + batchId + '/blocked?step=' + encodeURIComponent(step))
+        return fetch((catchup ? '/api/batches/catchup' : '/api/batches/' + batchId)
+            + '/blocked?step=' + encodeURIComponent(step))
           .then(jsonOrThrow)
           .then(function (d) { setData(d); setErr(null); })
           .catch(function (ex) { setErr(errText(ex)); });
@@ -558,7 +562,7 @@
       useEffect(function () {
         setData(null); setErr(null); setLog(null); setModalIdx(-1);
         load();
-      }, [batchId, step]);
+      }, [batchId, catchup, step]);
 
       var photos = (data && data.photos) || [];
 
@@ -570,9 +574,30 @@
       // writes land through worker_api / clear-pass, which know nothing
       // about that cache), then reload the page's detail AND this panel's
       // own blocked list — same "act()" shape the dismiss/ready buttons use.
+      //
+      // Catch-up: invalidate every batch the shown photos belong to, then ask
+      // the NAS for a catch-up check now — that check is what clears the
+      // card's "blocked" and runs the NAS steps the re-run unblocked
+      // (normalize aesthetics), instead of waiting up to 30 min for cron.
       function settle() {
-        return postJSON('/api/batches/' + batchId + '/invalidate', {})
-          .catch(function () {})
+        var ids = catchup
+          ? photos.map(function (p) { return p.batch_id; })
+              .filter(function (id, i, a) { return id != null && a.indexOf(id) === i; })
+          : [batchId];
+        return Promise.all(ids.map(function (id) {
+          return postJSON('/api/batches/' + id + '/invalidate', {}).catch(function () {});
+        }))
+          .then(function () {
+            if (!catchup) return null;
+            return postJSON('/api/admin/batch-catchup-kick', {})
+              .then(function (d) {
+                appendLog(d && d.started
+                  ? 'Catch-up check started — the card updates when it finishes (about a minute).'
+                  : 'Catch-up check not started' + (d && d.reason ? ': ' + d.reason : '')
+                    + ' — the next scheduled check picks this up.', d && d.started ? 'l-ok' : '');
+              })
+              .catch(function (ex) { appendLog('Catch-up check: ' + errText(ex), 'l-err'); });
+          })
           .then(function () { return onSettled ? onSettled() : Promise.resolve(); })
           .then(load);
       }
@@ -619,7 +644,8 @@
           passes: [step], mode: 'queue',
         }).then(function () {
           appendLog('Queued ' + photos.length + ' photo(s) for ' + BF.stepLabel(step)
-            + ' — attempts reset; a worker fleet run will pick them up.', 'l-ok');
+            + ' — attempts reset; a worker fleet run will pick them up'
+          + (catchup ? ' (Catch up launches one).' : '.'), 'l-ok');
         }).catch(function (ex) { appendLog('! ' + errText(ex), 'l-err'); })
           .then(settle)
           .then(function () { setBusy(null); });
@@ -636,7 +662,7 @@
 
       return e('div', { className: 'card blocked-panel' },
         e('div', { className: 'card-head' },
-          e('h2', null, 'Blocked — ' + BF.stepLabel(step)),
+          e('h2', null, (catchup ? 'Catch-up blocked — ' : 'Blocked — ') + BF.stepLabel(step)),
           e('button', { className: 'btn', disabled: !!busy, onClick: onClose }, '× Close')),
         err ? e('div', { className: 'error' }, err) : null,
         !data && !err ? e('div', { className: 'muted' }, 'Loading…') : null,
@@ -659,6 +685,8 @@
               }),
               e('div', { className: 'blocked-tile-meta' },
                 e('div', { className: 'blocked-tile-fn' }, p.filename || ('#' + p.photo_id)),
+                catchup && p.folder ? e('div', { className: 'blocked-tile-attempts' },
+                  p.folder.split('/').pop()) : null,
                 e('div', { className: 'blocked-tile-attempts' },
                   p.attempts == null ? 'attempts: unknown' : (p.attempts + ' attempt(s)')),
                 p.last_error ? e('div', { className: 'blocked-tile-err', title: p.last_error },
@@ -782,9 +810,9 @@
               }))))),
         line2 ? e('div', { className: 'muted' }, line2) : null,
         steps.length ? e('div', null,
-          // A blocked worker node's "Show blocked" opens the blocked-batches
-          // list: the per-photo panel is scoped to one batch.
-          e(Flow, { steps: steps, onInspect: function () { setOpenBlocked(true); } }),
+          // A blocked worker node's "Show blocked" opens the catch-up
+          // BlockedPanel: every blocked photo for that step, all batches.
+          e(Flow, { steps: steps, onInspect: props.onInspect }),
           e(Legend, null),
           liveOnly ? e('div', { className: 'muted' },
             'NAS steps appear after the next catch-up check.') : null) : null,
@@ -829,6 +857,8 @@
       var _lg = useState(null);         var log = _lg[0];       var setLog = _lg[1];
       // Which blocked worker-pass step the BlockedPanel is open for, or null.
       var _is = useState(null);         var inspectStep = _is[0]; var setInspectStep = _is[1];
+      // Which step the Catch-up card's all-batches BlockedPanel is open for.
+      var _cis = useState(null);        var catchupInspect = _cis[0]; var setCatchupInspect = _cis[1];
       // Workers per fleet launch. 3 matches the server default
       // (BatchLaunchFleetRequest.count), which clamps to 1..8. Remembered per
       // browser only — a convenience, not state anything else reads.
@@ -1152,7 +1182,15 @@
             err: launchErr || pollErr, note: launchNote, busy: catchupBusy,
             workerCount: workerCount, onWorkerCount: setWorkerCount,
             onLaunch: launchCatchup,
+            onInspect: setCatchupInspect,
           }),
+          catchupInspect ? e(BlockedPanel, {
+            key: 'catchup:' + catchupInspect,
+            catchup: true,
+            step: catchupInspect,
+            onClose: function () { setCatchupInspect(null); },
+            onSettled: function () { return Promise.all([loadCatchup(), loadList()]); },
+          }) : null,
           e('div', { className: 'card' },
             e('h2', null, 'Batches'),
             batches.length

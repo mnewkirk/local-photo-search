@@ -395,7 +395,8 @@ class TestBlockedEndpoint:
         data = resp.json()
         assert data["total"] == 1 and data["truncated"] is False
         assert data["photos"] == [{
-            "photo_id": ids[0], "filename": "img000.jpg", "attempts": 3,
+            "photo_id": ids[0], "filename": "img000.jpg", "folder": _DIR,
+            "attempts": 3,
             "last_error": "worker: description ends mid-sentence"}]
 
     @pytest.mark.parametrize("step", ["stacking", "ingest", "bogus"])
@@ -414,6 +415,57 @@ class TestBlockedEndpoint:
         resp = client.get(f"/api/batches/{batch_id}/blocked", params={"step": "faces"})
         assert resp.status_code == 200
         assert resp.json() == {"total": 0, "truncated": False, "photos": []}
+
+
+class TestCatchupBlockedEndpoint:
+    """GET /catchup/blocked — one panel's worth of blocked photos across
+    every catch-up candidate batch."""
+
+    def test_lists_blocked_photos_across_candidate_batches(self, client, db):
+        a, a_ids = _make_batch(db, "2090/2090-01-01_phone-a")
+        b, b_ids = _make_batch(db, "2090/2090-01-02_phone-b")
+        _exhaust(db, [a_ids[0], b_ids[2]], "aesthetics")
+        db.log_error("aesthetics", str(b_ids[2]), "worker: no score")
+        data = client.get("/api/batches/catchup/blocked",
+                          params={"step": "aesthetics"}).json()
+        assert data["total"] == 2 and data["truncated"] is False
+        assert [(p["photo_id"], p["batch_id"], p["folder"]) for p in data["photos"]] == [
+            (a_ids[0], a, "2090/2090-01-01_phone-a"),
+            (b_ids[2], b, "2090/2090-01-02_phone-b")]
+        assert data["photos"][1]["last_error"] == "worker: no score"
+
+    def test_reviewed_and_dismissed_batches_are_left_out(self, client, db):
+        a, a_ids = _make_batch(db, "2090/2090-01-01_phone-a")
+        b, b_ids = _make_batch(db, "2090/2090-01-02_phone-b")
+        c, c_ids = _make_batch(db, "2090/2090-01-03_phone-c")
+        ingest_batches.mark_ready(db, b)
+        ingest_batches.dismiss_batch(db, c)
+        _exhaust(db, a_ids + b_ids + c_ids, "describe")
+        data = client.get("/api/batches/catchup/blocked",
+                          params={"step": "describe"}).json()
+        assert {p["batch_id"] for p in data["photos"]} == {a}
+        assert data["total"] == 3
+
+    @pytest.mark.parametrize("step", ["stacking", "ingest", "bogus"])
+    def test_400_on_a_non_worker_pass(self, client, db, step):
+        _make_batch(db)
+        r = client.get("/api/batches/catchup/blocked", params={"step": step})
+        assert r.status_code == 400
+
+    def test_faces_is_an_empty_list(self, client, db):
+        _, ids = _make_batch(db)
+        _exhaust(db, ids, "faces")
+        assert client.get("/api/batches/catchup/blocked",
+                          params={"step": "faces"}).json() == {
+            "total": 0, "truncated": False, "photos": []}
+
+    def test_proxied_in_replica_mode(self, client, db, nas):
+        nas["box"]["response"] = _FakeResponse(
+            {"total": 0, "truncated": False, "photos": []})
+        client.get("/api/batches/catchup/blocked", params={"step": "describe"})
+        call = nas["calls"][0]
+        assert call["url"] == "http://nas.example:8000/api/batches/catchup/blocked"
+        assert call["params"] == {"step": "describe"}
 
 
 class TestInvalidateEndpoint:

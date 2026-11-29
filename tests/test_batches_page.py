@@ -97,3 +97,16 @@ def test_catchup_card_draws_live_boxes_and_fleet_queued(client):
     assert "BF.liveOnlySteps(" in card
     assert "NAS steps appear after the next catch-up check." in card
     assert "BF.markFleetQueued(" in card and "d.run.passes" in card
+
+
+def test_catchup_card_opens_an_all_batches_blocked_panel(client):
+    html = _page(client)
+    card = _catchup_card_src(html)
+    assert "onInspect: props.onInspect" in card
+    assert "onInspect: setCatchupInspect" in html
+    assert "catchup: true" in html
+    panel = html[html.index("function BlockedPanel("):html.index("function CatchupCard(")]
+    assert "'/api/batches/catchup'" in panel
+    # A re-run asks the NAS for a catch-up check instead of waiting for cron.
+    assert "/api/admin/batch-catchup-kick" in panel
+    assert "p.batch_id" in panel

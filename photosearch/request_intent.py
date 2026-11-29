@@ -197,6 +197,7 @@ _RULES: list[tuple[Optional[str], str, Callable]] = [
     ("GET", r"/api/batches", _fixed("Poll ingest batches")),
     ("GET", r"/api/batches/catchup", _fixed("Load the catch-up summary")),
     ("GET", r"/api/batches/catchup/live", _fixed("Load live catch-up worker progress")),
+    ("GET", r"/api/batches/catchup/blocked", _fixed("List blocked catch-up photos for one step")),
     ("POST", r"/api/batches/catchup/run", _fixed("Record a catch-up fleet run")),
     ("POST", r"/api/batches/catchup/end", _fixed("End the catch-up fleet run")),
     ("GET", r"/api/batches/(?P<id>\d+)", _fixed("Poll batch {id}")),

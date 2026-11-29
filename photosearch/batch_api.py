@@ -258,6 +258,20 @@ def catchup_summary_endpoint():
         }
 
 
+@router.get("/catchup/blocked")
+def catchup_blocked_endpoint(step: str = Query(...)):
+    """`GET /{id}/blocked` across every catch-up candidate batch: the photos
+    behind a blocked box on the Catch-up card. Operator-opened, not polled,
+    so not memoized. Must stay registered before `/{batch_id}/blocked`."""
+    if _nas_url():
+        return _proxy("GET", "/api/batches/catchup/blocked", params={"step": step})
+    from .batch_state import WORKER_PASSES, catchup_blocked_photo_detail
+    if step not in WORKER_PASSES:
+        raise HTTPException(400, f"not a worker pass: {step}")
+    with _get_db() as db:
+        return catchup_blocked_photo_detail(db, step)
+
+
 # ---------------------------------------------------------------------------
 # GET /api/batches/catchup/live — the Catch-up card's live worker overlay
 # ---------------------------------------------------------------------------

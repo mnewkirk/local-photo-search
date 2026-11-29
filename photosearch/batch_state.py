@@ -731,7 +731,19 @@ def blocked_photo_ids(db, batch_id: int, step: str) -> list[int]:
     batch = ingest_batches.get_batch(db, batch_id)
     if batch is None:
         raise ValueError(f"no such batch: {batch_id!r}")
-    ids = ingest_batches.batch_photo_ids(db, batch)
+    return _blocked_among(db, ingest_batches.batch_photo_ids(db, batch), step)
+
+
+def catchup_blocked_photo_ids(db, step: str) -> list[int]:
+    """`blocked_photo_ids` across every catch-up candidate batch at once
+    (`ingest_batches.catchup_photo_ids`): the Catch-up card's one panel."""
+    if step not in WORKER_PASSES or step in _EMPTY_OUTPUT_IS_DONE:
+        return []
+    return _blocked_among(db, ingest_batches.catchup_photo_ids(db), step)
+
+
+def _blocked_among(db, ids: list[int], step: str) -> list[int]:
+    """The ids among `ids` that `step`'s `failed` count is made of, ascending."""
     where, params = _failed_sql(step)
     out: list[int] = []
     for chunk in _chunks(ids):
@@ -760,14 +772,30 @@ def blocked_photo_detail(db, batch_id: int, step: str, limit: int = 200) -> dict
     Costs one ids query, one detail query over at most `limit` photos, and one
     `index_errors` read filtered to those ids — never a query per photo.
     """
-    ids = blocked_photo_ids(db, batch_id, step)
+    return _blocked_detail(db, blocked_photo_ids(db, batch_id, step), step, limit)
+
+
+def catchup_blocked_photo_detail(db, step: str, limit: int = 200) -> dict:
+    """`blocked_photo_detail` across every catch-up candidate batch. Each photo
+    also carries `folder` and `batch_id`, so the panel can label a tile with
+    its batch and invalidate the batches a re-run touched."""
+    out = _blocked_detail(db, catchup_blocked_photo_ids(db, step), step, limit)
+    if out["photos"]:
+        batch_by_dir = {b["directory"]: b["id"]
+                        for b in ingest_batches.catchup_candidates(db)}
+        for p in out["photos"]:
+            p["batch_id"] = batch_by_dir.get(p.get("folder"))
+    return out
+
+
+def _blocked_detail(db, ids: list[int], step: str, limit: int) -> dict:
     limit = max(0, int(limit))
     shown = ids[:limit]
     photos: list[dict] = []
     if shown:
         placeholders = ",".join("?" * len(shown))
         rows = db.conn.execute(
-            f"SELECT p.id, p.filename, p.filepath, wp.attempts FROM photos p "
+            f"SELECT p.id, p.filename, p.filepath, p.folder, wp.attempts FROM photos p "
             f"LEFT JOIN worker_processed wp "
             f"  ON wp.photo_id = p.id AND wp.pass_type = ? "
             f"WHERE p.id IN ({placeholders}) ORDER BY p.id",
@@ -786,6 +814,7 @@ def blocked_photo_detail(db, batch_id: int, step: str, limit: int = 200) -> dict
             photos.append({
                 "photo_id": r["id"],
                 "filename": filename,
+                "folder": r["folder"],
                 "attempts": r["attempts"],
                 "last_error": last_error.get(str(r["id"])),
             })
