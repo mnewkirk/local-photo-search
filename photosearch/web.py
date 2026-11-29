@@ -42,6 +42,7 @@ from .worker_api import (
 )
 from .admin_api import router as admin_router
 from .batch_api import router as batches_router
+from .upload_api import router as upload_router
 from .category_grounding_eval_api import router as category_grounding_eval_router
 from .eval_api import router as eval_router
 from .eval_api import sheet_router as eval_sheet_router
@@ -55,6 +56,7 @@ from .model_eval_api import router as model_eval_router
 app = FastAPI(title="local-photo-search", version="0.1.0")
 app.include_router(worker_router)
 app.include_router(batches_router)
+app.include_router(upload_router)
 app.include_router(eval_router)
 app.include_router(eval_sheet_router)
 app.include_router(model_eval_router)
@@ -7358,6 +7360,14 @@ if _frontend_dir.exists():
         if page.exists():
             return HTMLResponse(page.read_text(), headers={"Cache-Control": "no-cache"})
         return HTMLResponse("<h1>Batches page not found</h1>")
+
+    @app.get("/upload")
+    def serve_upload():
+        """Serve the Add-photos page (photosearch/upload_api.py)."""
+        page = _frontend_dir / "upload.html"
+        if page.exists():
+            return HTMLResponse(page.read_text(), headers={"Cache-Control": "no-cache"})
+        return HTMLResponse("<h1>Upload page not found</h1>")
 
     @app.get("/eval/visual-tags")
     def serve_eval_visual_tags():

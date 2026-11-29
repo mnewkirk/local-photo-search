@@ -33,7 +33,7 @@ MAX_INTENT = 300
 _PAGES = {
     "": "search page", "faces": "faces page", "merges": "merge review",
     "geotag": "geotag page", "map": "map", "review": "review page",
-    "status": "status page", "batches": "batches page",
+    "status": "status page", "batches": "batches page", "upload": "add-photos page",
     "admin": "maintenance page", "book": "photobook builder",
     "split": "split planner", "eval": "eval page", "collections": "collections",
 }
@@ -72,7 +72,9 @@ def _page_label(page: Optional[str]) -> Optional[str]:
 
 
 def _params(query: str) -> dict:
-    return {k: v[-1] for k, v in parse_qs(query, keep_blank_values=False).items()}
+    # A repeated person (?person=A&person=B, the multi-select) reads as "A, B".
+    return {k: (", ".join(v) if k == "person" else v[-1])
+            for k, v in parse_qs(query, keep_blank_values=False).items()}
 
 
 def _dates(p: dict) -> str:
@@ -138,6 +140,11 @@ def _full(m, p):
     return "Fetch the original of photo {id}".format(**m.groupdict())
 
 
+def _upload_file(m, p):
+    name = p.get("filename") or "a file"
+    return f"Upload {name} into _incoming/{p.get('source') or 'auto'}"
+
+
 # (method or None for any, path regex, builder(match, params) -> str)
 _RULES: list[tuple[Optional[str], str, Callable]] = [
     ("GET", r"/api/search", _search),
@@ -195,6 +202,10 @@ _RULES: list[tuple[Optional[str], str, Callable]] = [
     ("POST", r"/api/photos/bulk-set-tags", _fixed("Set tags on photos")),
     ("GET", r"/api/review/.*", _scoped("Review a shoot")),
     ("GET", r"/api/batches", _fixed("Poll ingest batches")),
+    ("GET", r"/api/upload/sources", _fixed("List the _incoming sources an upload can file under")),
+    ("POST", r"/api/upload/file", _upload_file),
+    ("POST", r"/api/upload/ingest", _fixed("Run the ingest sweep over uploaded files")),
+    ("POST", r"/api/upload/resolve", _fixed("Look up where uploaded files were filed")),
     ("GET", r"/api/batches/catchup", _fixed("Load the catch-up summary")),
     ("GET", r"/api/batches/catchup/live", _fixed("Load live catch-up worker progress")),
     ("GET", r"/api/batches/catchup/blocked", _fixed("List blocked catch-up photos for one step")),

@@ -1,0 +1,507 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Add photos — Photo Search</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    :root {
+      --bg: #0f0f0f;
+      --surface: #1a1a1a;
+      --surface2: #242424;
+      --border: #333;
+      --text: #e8e8e8;
+      --text-muted: #888;
+      --accent: #4a9eff;
+      --accent-hover: #6bb3ff;
+      --green: #4ade80;
+      --yellow: #facc15;
+      --red: #f87171;
+      --radius: 8px;
+    }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+      min-height: 100vh;
+    }
+
+    .header {
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      padding: 16px 24px;
+      position: sticky;
+      top: 0;
+      z-index: 100;
+    }
+    .header-inner {
+      max-width: 1000px;
+      margin: 0 auto;
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      min-height: 42px;
+      flex-wrap: wrap;
+    }
+    .logo { font-size: 18px; font-weight: 700; letter-spacing: -0.5px; }
+    .logo span { color: var(--accent); }
+    .nav-link { font-size: 13px; color: var(--accent); text-decoration: none; margin-left: 4px; }
+    .nav-link:hover { text-decoration: underline; }
+    .nav-link.active { color: var(--text); font-weight: 600; }
+
+    .container { max-width: 1000px; margin: 0 auto; padding: 28px 24px 60px; }
+    h1 { font-size: 22px; font-weight: 700; margin-bottom: 4px; }
+    h2 { font-size: 15px; font-weight: 600; margin-bottom: 10px; }
+    .page-sub { color: var(--text-muted); font-size: 13px; margin-bottom: 22px; }
+    .muted { color: var(--text-muted); font-size: 13px; }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px 18px;
+      margin-bottom: 18px;
+    }
+
+    .drop {
+      border: 2px dashed var(--border);
+      border-radius: var(--radius);
+      padding: 34px 20px;
+      text-align: center;
+      color: var(--text-muted);
+      transition: border-color .15s, background .15s;
+    }
+    .drop.over { border-color: var(--accent); background: rgba(74, 158, 255, 0.06); color: var(--text); }
+    .drop .big { font-size: 16px; color: var(--text); margin-bottom: 10px; }
+    .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+    .drop .row { justify-content: center; margin-top: 12px; }
+
+    button, select {
+      font: inherit; font-size: 13px;
+      background: var(--surface2); color: var(--text);
+      border: 1px solid var(--border); border-radius: var(--radius);
+      padding: 6px 14px; cursor: pointer;
+    }
+    button:hover:not(:disabled) { border-color: var(--accent); }
+    button:disabled { opacity: .5; cursor: default; }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    button.primary:hover:not(:disabled) { background: var(--accent-hover); }
+    label.check { font-size: 13px; display: inline-flex; gap: 6px; align-items: center; }
+
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    td { padding: 5px 6px; border-top: 1px solid var(--border); vertical-align: middle; }
+    td.size { color: var(--text-muted); text-align: right; white-space: nowrap; width: 80px; }
+    td.status { width: 260px; }
+    .bar { height: 4px; background: var(--surface2); border-radius: 2px; overflow: hidden; margin-top: 3px; }
+    .bar > div { height: 100%; background: var(--accent); }
+    .ok { color: var(--green); }
+    .warn { color: var(--yellow); }
+    .err { color: var(--red); }
+
+    .log {
+      background: #0a0a0a; border: 1px solid var(--border); border-radius: var(--radius);
+      font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace;
+      padding: 10px 12px; max-height: 280px; overflow: auto; white-space: pre-wrap;
+      margin-top: 10px;
+    }
+    .batch {
+      display: flex; gap: 14px; align-items: center; flex-wrap: wrap;
+      padding: 10px 0; border-top: 1px solid var(--border);
+    }
+    .batch:first-of-type { border-top: none; }
+    .batch .dir { font-family: ui-monospace, Menlo, monospace; font-size: 13px; }
+    .thumbs { display: flex; gap: 4px; flex-wrap: wrap; }
+    .thumbs img { width: 56px; height: 56px; object-fit: cover; border-radius: 4px; background: var(--surface2); }
+    a { color: var(--accent); }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+
+  <script crossorigin src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+  <script crossorigin src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+  <script src="/shared.js"></script>
+  <script>
+    var e = React.createElement;
+    var useState = React.useState;
+    var useEffect = React.useEffect;
+    var useRef = React.useRef;
+
+    // Flow: pick/drop files -> upload each into _incoming/<source>/ (one POST
+    // per file, so a cancel leaves only whole files) -> run the ingest sweep
+    // (SSE) -> resolve each hash to its photo + batch -> link to /batches,
+    // whose Run button launches the pipeline over that batch.
+
+    function fmtBytes(n) {
+      if (n < 1024) return n + ' B';
+      if (n < 1024 * 1024) return (n / 1024).toFixed(0) + ' KB';
+      if (n < 1024 * 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + ' MB';
+      return (n / 1024 / 1024 / 1024).toFixed(2) + ' GB';
+    }
+
+    function extOf(name) {
+      var i = name.lastIndexOf('.');
+      return i < 0 ? '' : name.slice(i).toLowerCase();
+    }
+
+    function detailOf(text, status) {
+      try { return JSON.parse(text).detail || text; } catch (_) { return text || ('HTTP ' + status); }
+    }
+
+    // XHR, not fetch: fetch has no upload progress.
+    function uploadOne(item, source, onProgress, xhrRef) {
+      return new Promise(function (resolve, reject) {
+        var qs = new URLSearchParams({ filename: item.file.name, source: source });
+        if (item.file.lastModified) qs.set('mtime', String(item.file.lastModified / 1000));
+        var xhr = new XMLHttpRequest();
+        xhrRef.current = xhr;
+        xhr.open('POST', '/api/upload/file?' + qs.toString());
+        xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+        xhr.upload.onprogress = function (ev) {
+          if (ev.lengthComputable) onProgress(ev.loaded / ev.total);
+        };
+        xhr.onload = function () {
+          xhrRef.current = null;
+          if (xhr.status >= 200 && xhr.status < 300) resolve(JSON.parse(xhr.responseText));
+          else reject(new Error(detailOf(xhr.responseText, xhr.status)));
+        };
+        xhr.onerror = function () { xhrRef.current = null; reject(new Error('network error')); };
+        xhr.onabort = function () { xhrRef.current = null; reject(new Error('cancelled')); };
+        xhr.send(item.file);
+      });
+    }
+
+    function resolveItems(items) {
+      return fetch('/api/upload/resolve', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ items: items.map(function (it) {
+          return { sha256: it.result.sha256, saved_as: it.result.saved_as };
+        }) }),
+      }).then(function (r) {
+        if (!r.ok) return r.text().then(function (t) { throw new Error(detailOf(t, r.status)); });
+        return r.json();
+      }).then(function (d) { return d.items || []; });
+    }
+
+    // Stream the ingest sweep; resolves with the terminal frame.
+    function streamIngest(onLine, signal) {
+      return fetch('/api/upload/ingest', { method: 'POST', signal: signal }).then(function (r) {
+        if (!r.ok) return r.text().then(function (t) { throw new Error(detailOf(t, r.status)); });
+        var reader = r.body.getReader();
+        var dec = new TextDecoder();
+        var buf = '';
+        var terminal = null;
+        function handle(chunk) {
+          var f = PS.parseSSEFrame(chunk);
+          if (!f) return;
+          if (f.event === 'line') onLine(f.data.line);
+          else if (f.event === 'start') onLine('$ ' + f.data.cmd);
+          else if (f.event === 'done' || f.event === 'fatal' || f.event === 'cancelled') terminal = f;
+        }
+        function pump() {
+          return reader.read().then(function (res) {
+            if (res.done) {
+              if (buf.trim()) handle(buf);
+              return terminal || { event: 'fatal', data: { error: 'stream closed before the sweep finished' } };
+            }
+            buf += dec.decode(res.value, { stream: true });
+            var parts = buf.split('\n\n');
+            buf = parts.pop();
+            parts.forEach(handle);
+            // The server may hold the stream open after `done`: act on it.
+            if (terminal) { reader.cancel().catch(function () {}); return terminal; }
+            return pump();
+          });
+        }
+        return pump();
+      });
+    }
+
+    function Page() {
+      var _s = useState(null);      var sources = _s[0];   var setSources = _s[1];
+      var _src = useState('auto');  var source = _src[0];  var setSource = _src[1];
+      var _i = useState([]);        var items = _i[0];     var setItems = _i[1];
+      var _ph = useState('idle');   var phase = _ph[0];    var setPhase = _ph[1];
+      var _ov = useState(false);    var over = _ov[0];     var setOver = _ov[1];
+      var _ai = useState(true);     var autoIngest = _ai[0]; var setAutoIngest = _ai[1];
+      var _log = useState([]);      var log = _log[0];     var setLog = _log[1];
+      var _err = useState(null);    var err = _err[0];     var setErr = _err[1];
+      var _res = useState(null);    var resolved = _res[0]; var setResolved = _res[1];
+      var fileRef = useRef(null);
+      var dirRef = useRef(null);
+      var xhrRef = useRef(null);
+      var cancelRef = useRef(false);
+      var abortRef = useRef(null);
+      var logRef = useRef(null);
+      var itemsRef = useRef(items);
+      itemsRef.current = items;
+
+      useEffect(function () {
+        fetch('/api/upload/sources').then(function (r) {
+          if (!r.ok) return r.text().then(function (t) { throw new Error(detailOf(t, r.status)); });
+          return r.json();
+        }).then(setSources).catch(function (ex) { setErr('Could not load sources: ' + ex.message); });
+      }, []);
+
+      useEffect(function () {
+        if (logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight;
+      }, [log]);
+
+      var exts = (sources && sources.extensions) || [];
+      var busy = phase === 'uploading' || phase === 'ingesting';
+
+      function patch(idx, fields) {
+        setItems(function (prev) {
+          var next = prev.slice();
+          next[idx] = Object.assign({}, next[idx], fields);
+          return next;
+        });
+      }
+
+      function addFiles(fileList) {
+        var add = [];
+        Array.prototype.forEach.call(fileList, function (f) {
+          if (f.name.charAt(0) === '.') return;
+          var ok = !exts.length || exts.indexOf(extOf(f.name)) >= 0;
+          add.push({ file: f, state: ok ? 'queued' : 'skipped',
+                     note: ok ? '' : 'not a photo, RAW or video', progress: 0 });
+        });
+        if (phase === 'done') { setResolved(null); setLog([]); setPhase('idle'); }
+        setItems(function (prev) {
+          var keep = phase === 'done' ? [] : prev;
+          return keep.concat(add);
+        });
+      }
+
+      function upload() {
+        cancelRef.current = false;
+        setErr(null);
+        setPhase('uploading');
+        var list = itemsRef.current;
+        var idx = 0;
+        function next() {
+          if (cancelRef.current) return Promise.resolve();
+          while (idx < list.length && list[idx].state !== 'queued' && list[idx].state !== 'error') idx++;
+          if (idx >= list.length) return Promise.resolve();
+          var i = idx++;
+          patch(i, { state: 'uploading', progress: 0, note: '' });
+          return uploadOne(list[i], source, function (p) { patch(i, { progress: p }); }, xhrRef)
+            .then(function (res) {
+              patch(i, { state: 'saved', progress: 1, result: res,
+                         note: res.duplicate ? 'already in _incoming' : '' });
+            })
+            .catch(function (ex) {
+              patch(i, { state: cancelRef.current ? 'queued' : 'error', note: ex.message });
+            })
+            .then(next);
+        }
+        return next().then(function () {
+          if (cancelRef.current) { setPhase('idle'); return; }
+          var saved = itemsRef.current.filter(function (it) { return it.state === 'saved'; });
+          if (!saved.length) { setPhase('idle'); return; }
+          // Before the sweep: a hash that already has a row was in the library
+          // already — the sweep will park it in .processed, not re-add it.
+          return resolveItems(saved).then(function (rows) {
+            var known = {};
+            rows.forEach(function (r) { if (r.status === 'indexed') known[r.sha256] = r; });
+            setItems(function (prev) {
+              return prev.map(function (it) {
+                return it.state === 'saved' && known[it.result.sha256]
+                  ? Object.assign({}, it, { state: 'known', note: 'already in the library',
+                                            existing: known[it.result.sha256] })
+                  : it;
+              });
+            });
+          }).catch(function () { /* labelling only */ }).then(function () {
+            setPhase('uploaded');
+            if (autoIngest) return ingest();
+          });
+        });
+      }
+
+      function cancel() {
+        cancelRef.current = true;
+        if (xhrRef.current) xhrRef.current.abort();
+        if (abortRef.current) abortRef.current.abort();
+      }
+
+      function ingest() {
+        setErr(null);
+        setPhase('ingesting');
+        setLog([]);
+        var ac = new AbortController();
+        abortRef.current = ac;
+        return streamIngest(function (line) {
+          setLog(function (prev) { return prev.concat([line]); });
+        }, ac.signal).then(function (term) {
+          abortRef.current = null;
+          if (term.event === 'fatal') throw new Error(term.data.error || 'ingest failed');
+          if (term.data && term.data.returncode) {
+            setLog(function (prev) { return prev.concat(['(exit ' + term.data.returncode + ')']); });
+          }
+          var fresh = itemsRef.current.filter(function (it) { return it.state === 'saved'; });
+          var known = itemsRef.current.filter(function (it) { return it.state === 'known'; })
+            .map(function (it) { return Object.assign({}, it.existing, { status: 'known' }); });
+          return (fresh.length ? resolveItems(fresh) : Promise.resolve([])).then(function (rows) {
+            return rows.concat(known);
+          });
+        }).then(function (rows) {
+          setResolved(rows);
+          setPhase('done');
+        }).catch(function (ex) {
+          abortRef.current = null;
+          setErr(ex.name === 'AbortError' ? 'Stopped watching the sweep (it keeps running on the server).' : ex.message);
+          setPhase('uploaded');
+        });
+      }
+
+      function onDrop(ev) {
+        ev.preventDefault();
+        setOver(false);
+        if (!busy && ev.dataTransfer && ev.dataTransfer.files) addFiles(ev.dataTransfer.files);
+      }
+
+      var queued = items.filter(function (it) { return it.state === 'queued' || it.state === 'error'; }).length;
+      var savedCount = items.filter(function (it) { return it.state === 'saved' || it.state === 'known'; }).length;
+      var totalBytes = items.reduce(function (a, it) { return a + (it.state === 'skipped' ? 0 : it.file.size); }, 0);
+
+      // Group resolved rows by batch for the result card.
+      var groups = null;
+      if (resolved) {
+        var byKey = {};
+        groups = [];
+        resolved.forEach(function (r) {
+          var key = r.status === 'indexed' ? (r.batch_id != null ? 'b' + r.batch_id : 'f' + r.folder) : r.status;
+          if (!byKey[key]) {
+            byKey[key] = { key: key, status: r.status, batch_id: r.batch_id, folder: r.folder, rows: [] };
+            groups.push(byKey[key]);
+          }
+          byKey[key].rows.push(r);
+        });
+      }
+
+      function statusCell(it) {
+        if (it.state === 'uploading') {
+          return e('div', null, 'Uploading ' + Math.round(it.progress * 100) + '%',
+            e('div', { className: 'bar' }, e('div', { style: { width: (it.progress * 100) + '%' } })));
+        }
+        var label = { queued: 'Waiting', saved: 'Uploaded', known: 'Uploaded',
+                      error: 'Failed', skipped: 'Skipped' }[it.state] || it.state;
+        var cls = { saved: 'ok', known: 'warn', error: 'err', skipped: 'warn' }[it.state] || 'muted';
+        return e('span', { className: cls }, label + (it.note ? ' — ' + it.note : ''));
+      }
+
+      var accept = exts.join(',');
+
+      return e('div', null,
+        e(PS.SharedHeader, { activePage: 'upload' }),
+        e('div', { className: 'container' },
+          e('h1', null, 'Add photos'),
+          e('div', { className: 'page-sub' },
+            'Files go to _incoming/ on the NAS, then the normal ingest sweep files them by date and camera and registers a batch. ',
+            'Open that batch to run the pipeline over it.'),
+
+          err ? e('div', { className: 'card err' }, err) : null,
+
+          e('div', { className: 'card' },
+            e('div', {
+              className: 'drop' + (over ? ' over' : ''),
+              onDragOver: function (ev) { ev.preventDefault(); if (!busy) setOver(true); },
+              onDragLeave: function () { setOver(false); },
+              onDrop: onDrop,
+            },
+              e('div', { className: 'big' }, 'Drop photos, RAW files or videos here'),
+              e('div', null, 'or'),
+              e('div', { className: 'row' },
+                e('button', { type: 'button', disabled: busy, onClick: function () { fileRef.current.click(); } }, 'Choose files…'),
+                e('button', { type: 'button', disabled: busy, onClick: function () { dirRef.current.click(); } }, 'Choose a folder…')),
+              e('input', { ref: fileRef, type: 'file', multiple: true, accept: accept, style: { display: 'none' },
+                           onChange: function (ev) { addFiles(ev.target.files); ev.target.value = ''; } }),
+              e('input', { ref: dirRef, type: 'file', multiple: true, webkitdirectory: '', style: { display: 'none' },
+                           onChange: function (ev) { addFiles(ev.target.files); ev.target.value = ''; } })),
+
+            e('div', { className: 'row', style: { marginTop: 14 } },
+              e('span', { className: 'muted' }, 'File under:'),
+              e('select', { value: source, disabled: busy || !sources,
+                            onChange: function (ev) { setSource(ev.target.value); },
+                            title: 'Auto names the folder after the camera model in each file’s EXIF (YYYY-MM-DD_<model>); a phone source files it as YYYY-MM-DD_phone-<name>.' },
+                e('option', { value: 'auto' }, 'Auto (camera from EXIF)'),
+                ((sources && sources.sources) || []).map(function (s) {
+                  return e('option', { key: s, value: s }, s);
+                })),
+              e('label', { className: 'check' },
+                e('input', { type: 'checkbox', checked: autoIngest, disabled: busy,
+                             onChange: function (ev) { setAutoIngest(ev.target.checked); } }),
+                'File into the library when uploads finish'),
+              e('span', { style: { flex: 1 } }),
+              busy
+                ? e('button', { type: 'button', onClick: cancel }, phase === 'uploading' ? 'Cancel upload' : 'Stop watching')
+                : null,
+              phase === 'uploaded' && savedCount && !autoIngest
+                ? e('button', { type: 'button', className: 'primary', onClick: ingest }, 'File into library')
+                : null,
+              phase === 'uploaded' && savedCount && autoIngest && err
+                ? e('button', { type: 'button', onClick: ingest }, 'Retry filing')
+                : null,
+              e('button', { type: 'button', className: 'primary', disabled: busy || !queued || (sources && !sources.available),
+                            onClick: upload },
+                queued ? 'Upload ' + queued + ' file' + (queued === 1 ? '' : 's') : 'Upload')),
+            sources && !sources.available
+              ? e('div', { className: 'err', style: { marginTop: 8, fontSize: 13 } },
+                  'The server has no incoming folder (' + sources.incoming_root + ').')
+              : null),
+
+          items.length ? e('div', { className: 'card' },
+            e('div', { className: 'row', style: { justifyContent: 'space-between', marginBottom: 6 } },
+              e('h2', { style: { margin: 0 } }, items.length + ' file' + (items.length === 1 ? '' : 's') + ' · ' + fmtBytes(totalBytes)),
+              !busy ? e('button', { type: 'button', onClick: function () {
+                setItems([]); setResolved(null); setLog([]); setPhase('idle'); setErr(null);
+              } }, 'Clear') : null),
+            e('table', null, e('tbody', null,
+              items.map(function (it, i) {
+                return e('tr', { key: i },
+                  e('td', null, it.file.webkitRelativePath || it.file.name),
+                  e('td', { className: 'size' }, fmtBytes(it.file.size)),
+                  e('td', { className: 'status' }, statusCell(it)));
+              })))) : null,
+
+          (phase === 'ingesting' || log.length) ? e('div', { className: 'card' },
+            e('h2', null, phase === 'ingesting' ? 'Filing into the library…' : 'Ingest log'),
+            e('div', { className: 'log', ref: logRef }, log.length ? log.join('\n') : 'Starting…')) : null,
+
+          groups ? e('div', { className: 'card' },
+            e('h2', null, 'Where they went'),
+            groups.map(function (g) {
+              var thumbs = g.rows.filter(function (r) { return r.photo_id; }).slice(0, 12);
+              var title;
+              if (g.status === 'pending') title = e('span', { className: 'warn' }, 'Still in _incoming (the sweep did not take them — see the log)');
+              else if (g.status === 'known') title = e('span', { className: 'muted' }, 'Already in the library (not added again)');
+              else if (g.status === 'filed_no_row') title = e('span', { className: 'muted' }, 'Filed without a photo row (RAW files sit beside their JPEG)');
+              else title = e('span', { className: 'dir' }, g.folder);
+              return e('div', { key: g.key, className: 'batch' },
+                e('div', { style: { flex: 1, minWidth: 240 } },
+                  title,
+                  e('div', { className: 'muted' }, g.rows.length + ' file' + (g.rows.length === 1 ? '' : 's'))),
+                thumbs.length ? e('div', { className: 'thumbs' }, thumbs.map(function (r) {
+                  return e('a', { key: r.photo_id, href: '/?photo=' + r.photo_id, title: r.filename },
+                    e('img', { src: '/api/photos/' + r.photo_id + '/thumbnail', loading: 'lazy', alt: r.filename }));
+                })) : null,
+                g.batch_id != null
+                  ? e('a', { href: '/batches?batch=' + g.batch_id },
+                      e('button', { type: 'button', className: 'primary' }, 'Open batch & run pipeline →'))
+                  : (g.status === 'indexed'
+                      ? e('span', { className: 'muted' }, 'no batch for this folder')
+                      : null));
+            })) : null
+        ));
+    }
+
+    ReactDOM.createRoot(document.getElementById('root')).render(e(Page, null));
+  </script>
+</body>
+</html>

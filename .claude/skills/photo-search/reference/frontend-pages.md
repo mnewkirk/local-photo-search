@@ -26,6 +26,14 @@ Adaptive clustering of CLIP embeddings to select representative photos:
 - `PS.GooglePhotosButton` — Upload single photo to Google Photos from modal sidebar
 - `PS.formatFocalLength()` / `PS.formatFNumber()` — EXIF display helpers
 
+### /upload (Add photos)
+
+Drop or pick files/folders → per-file XHR upload with progress (cancel aborts the
+current file; finished files stay whole) → hashes already in the library are
+labelled before the sweep → ingest SSE log → "Where they went" groups files by
+folder with an "Open batch & run pipeline" link to `/batches?batch=N`.
+API: `api-endpoints.md`, "Add photos from the browser".
+
 <!-- moved verbatim from SKILL.md (line 751) on 2026-10-19 -->
 ### /status page
 

@@ -220,6 +220,18 @@ Read when you need a route's path, parameters or response shape.
 - `GET /api/review/load` — Load saved selections
 - `POST /api/review/toggle/{id}` — Toggle photo selection
 
+### Add photos from the browser (`/upload`, `photosearch/upload_api.py`)
+- `GET /api/upload/sources` — `_incoming` source labels + accepted extensions.
+- `POST /api/upload/file?filename=&source=auto|<label>&mtime=` — raw body, one
+  file per request, into `_incoming/<source>/` (`auto` = `unknown-camera`, so the
+  folder is named from the file's EXIF model). Hidden temp file + `os.link`:
+  never overwrites (`name (1).ext`); same bytes under the same name = `duplicate`.
+- `POST /api/upload/ingest` — SSE; the ordinary `ingest-incoming --no-colors`
+  sweep (shares the admin Ingest button's lock, 409 while one runs).
+- `POST /api/upload/resolve` — `{items:[{sha256, saved_as}]}` → photo id, folder,
+  `batch_id`, or `pending` / `filed_no_row` (RAW companions get no row).
+- Replica: all four forward to the NAS (the file is spooled locally first).
+
 <!-- moved verbatim from SKILL.md (line 517) on 2026-10-19 -->
 ### Ingest batches (`/batches`, M "ingest batch" — see CLAUDE.md for the traps)
 - `GET /api/batches` — pure SQL: active sweep (if any) + the batch list
