@@ -32,6 +32,7 @@ Full history and measurements: docs/notes/workers.md, docs/notes/sharpness.md (c
 
 - **Each pass unloads its model from LM Studio when it drains** — `worker._release_llm_models` → `describe.unload_openai_models`. Keep a model the next pass shares or another worker still holds a live claim on; a failed status call or the Ollama route unloads nothing.
 - **Routing LLM passes to LM Studio (OpenAI-compatible)** — models are chosen by role env var, not by name. Fleet role models live only in `rerun.FLEET_ROLE_MODELS`; reasoning models need `PHOTOSEARCH_LLM_REASONING_EFFORT=none` (`rerun.FLEET_REASONING_EFFORT`) or they return `''`. Log provenance through `describe.effective_model` / `worker._provenance_kwargs`, never the nominal CLI default.
+- **Slow LM Studio looks like unreachable LM Studio** — a model on the iGPU (or spilled to system RAM) answers, but 3 parallel vision calls blow the 120 s cap: `openai chat exceeded 120s wall-clock`, photos deferred, never failed. Check `healthwatch.py check --role desktop llm_gpu` (also printed by `run-workers.sh` at launch and in `--status`) before debugging the network. docs/notes/healthwatch.md "LLM on the integrated GPU (2026-11-27)".
 - **GPU acceleration** — `clip_embed.py` / `quality.py` / `faces.py` auto-detect CUDA/ROCm, gated by `PHOTOSEARCH_DEVICE`; the Docker fleet is CPU-only, so GPU and video passes need `--native`.
 
 ## Watching jobs

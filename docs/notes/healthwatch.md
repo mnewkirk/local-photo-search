@@ -46,3 +46,31 @@ reports (it never starts a Claude session). It runs on the host's Python
 rather than in Docker, so it keeps working when Docker is the thing that broke.
 It is a timer-driven oneshot, not a daemon: each cycle loads state.json, runs
 the checks, and saves state.
+
+### LLM on the integrated GPU (2026-11-27)
+
+Symptom: the UI worker fleet (aesthetics, qwen2.5-vl-7b) made no progress; worker logs
+showed `openai chat exceeded 120s wall-clock` on every attempt and photos were deferred.
+It looked like "workers can't reach LM Studio", but `localhost:1234` answered fine.
+LM Studio's server log showed prompt processing crawling (0 → 43.6 % in 25 s with 3
+requests in flight); one image alone took 10–27 s against ~1 s normally.
+
+Cause: `llama-server` held 1.8 GB dedicated + 5.7 GB shared memory on adapter LUID
+`0x195b2` = AMD Radeon(TM) Graphics (the iGPU), the 7900 XTX nearly idle. No monitor was
+attached to the 7900 XTX, so Windows made the iGPU primary; the Vulkan runtime (LM
+Studio updated it to 2.83.0 at 21:36 the same evening) listed the iGPU first, and LM
+Studio's GPU selection is pinned by index (`GGML_VK_VISIBLE_DEVICES=0`), so "GPU 0"
+silently became the iGPU. The iGPU reports 31.8 GiB (borrowed system RAM), so the model
+"fit" and nothing errored. Fixed in LM Studio > Settings > Hardware.
+
+Why nothing flagged it: timeouts are transient (`worker._TRANSIENT`), so the fleet defers
+rather than recording failures, and nothing watched GPU placement.
+
+Added: the desktop `llm_gpu` check. One PowerShell call joins three Windows sources: the
+display adapters' LUIDs (PnP device property `{60B193CB-5276-4D0F-96FC-F173ABAD3EC6} 2`)
+and VRAM (`HardwareInformation.qwMemorySize` in the driver key), displays attached to
+the desktop (`EnumDisplayDevices`), and per-process GPU memory by LUID (`\GPU Process
+Memory(*)` counters). It fails when a model process's footprint is mostly on an adapter
+other than the largest-VRAM one, or > 25 % shared. ~4 s per run. The same line is
+printed by `run-workers.sh` at launch (LLM passes, WSL) and in `--status`, and the
+worker's timeout message now points at the check.

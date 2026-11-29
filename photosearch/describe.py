@@ -825,8 +825,13 @@ def _openai_chat_attempts(
         try:
             kind, val = result_q.get(timeout=timeout)  # hard wall-clock cap
         except _queue.Empty:
+            # The backend accepted the request but is too slow: usually the model
+            # is on the wrong GPU (an iGPU, or spilled to system RAM), not a
+            # network problem. healthwatch's `llm_gpu` check names the GPU.
             kind, val = "err", TimeoutError(
-                f"openai chat exceeded {timeout}s wall-clock on attempt {attempt}/{retries}")
+                f"openai chat exceeded {timeout}s wall-clock on attempt {attempt}/{retries}"
+                " (backend reachable but slow: is the model on the right GPU? "
+                "`healthwatch.py check --role desktop llm_gpu`)")
         finally:
             wd_stop.set()
 

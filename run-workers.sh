@@ -124,6 +124,40 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 is_wsl() { grep -qi microsoft /proc/version 2>/dev/null; }
 
+llm_passes_requested() {
+    # 0 if any pass in $PASSES calls an LLM (LM Studio or Ollama).
+    local IFS=','
+    for p in $PASSES; do
+        case "$p" in
+            describe|verify|category-visual|category-content|keywords|aesthetics|video-subjects|video-describe) return 0 ;;
+        esac
+    done
+    return 1
+}
+
+report_llm_gpu() {
+    # WSL2 only: which GPU holds the loaded LLM weights (healthwatch check llm_gpu).
+    # A model that lands on the integrated GPU (e.g. no monitor on the 7900 XTX) is
+    # reachable but ~20x slower, so every vision call hits the 120 s timeout and the
+    # fleet looks like it "can't reach LM Studio".
+    is_wsl || return 0
+    local hw="$SCRIPT_DIR/healthwatch/healthwatch.py" line
+    [ -f "$hw" ] && command -v python3 >/dev/null 2>&1 || return 0
+    line=$(python3 "$hw" check --role desktop llm_gpu 2>/dev/null | grep '^llm_gpu' | tail -1)
+    [ -n "$line" ] || return 0
+    local detail
+    detail=$(printf '%s' "$line" | sed -E 's/^llm_gpu +[A-Za-z]+ +//')
+    case "$line" in
+        *FAILING*)
+            echo "  WARNING: LLM weights are not in the discrete GPU's VRAM — expect 120s timeouts:" >&2
+            echo "    $detail" >&2
+            echo "    Fix: LM Studio > Settings > Hardware: enable the RX 7900 XTX, disable the iGPU;" >&2
+            echo "    eject + reload the models. Runbook: .claude/skills/photo-search/reference/healthwatch.md" >&2 ;;
+        *skipped*) ;;
+        *) echo "  LLM GPU: $detail" ;;
+    esac
+}
+
 detect_mode() {
     [ "$MODE" != "auto" ] && return
     if is_wsl; then MODE="native"; else MODE="docker"; fi
@@ -802,6 +836,7 @@ do_status_native() {
         fi
     done
     [ "$live" -eq 0 ] && echo "  (no live workers — all exited; queue likely drained)"
+    report_llm_gpu
     echo ""
     print_remaining_queue
     echo "=== Recent Progress ==="
@@ -1150,6 +1185,12 @@ if ollama_needed; then
         ensure_ollama_models
         check_ollama_gpu
     fi
+    echo ""
+fi
+
+if llm_passes_requested && is_wsl; then
+    echo "Checking which GPU holds the LLM weights..."
+    report_llm_gpu
     echo ""
 fi
 

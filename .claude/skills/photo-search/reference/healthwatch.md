@@ -53,6 +53,7 @@ Windows toast. Undelivered notifications are kept in `state.json` (`undelivered`
 | desktop | `replica` | replica unit/`/api/health` down | restart it (skipped while `cli.py worker` runs) |
 | desktop | `replica_fresh` (warn) | last sync > 36 h | none |
 | desktop | `nas_watcher` | NAS `status.md` older than 10 min | none |
+| desktop | `llm_gpu` (debounce 1) | a loaded LLM (llama-server, Ollama) sits on a GPU other than the one with the most VRAM, or > 25 % of it in shared system RAM; the summary also says which GPU drives a display | none: fix the GPU in LM Studio > Settings > Hardware, reload the models |
 
 A check opens an incident after `debounce` consecutive failures (2 unless noted), runs
 its fix at most `max_fixes` times (2) and re-checks after each, and sends "Needs
@@ -77,4 +78,5 @@ sudo python3 healthwatch/healthwatch.py snapshot          # post-update baseline
 sudo python3 healthwatch/healthwatch.py notify-test       # check that the phone gets pushes
 sudo systemctl list-timers healthwatch.timer; sudo journalctl -u healthwatch.service -n 50
 python3 healthwatch/healthwatch.py run --role desktop --no-fix   # one desktop cycle, fixes off
+python3 healthwatch/healthwatch.py check --role desktop llm_gpu  # which GPU holds the LLM weights (also in run-workers.sh launch + --status)
 ```
