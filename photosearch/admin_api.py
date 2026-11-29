@@ -1419,8 +1419,20 @@ def _fleet_env() -> dict:
 
 
 @router.post("/workers/start")
-def admin_workers_start(req: WorkersStartRequest):
-    """Launch a native worker fleet for the given passes (run-workers.sh)."""
+def admin_workers_start_route(req: WorkersStartRequest):
+    """HTTP face of `admin_workers_start`. A separate function so the internal
+    `_catchup` keyword never becomes a query parameter: FastAPI would expose
+    it, and `?_catchup=true` would skip the catch-up guard."""
+    return admin_workers_start(req)
+
+
+def admin_workers_start(req: WorkersStartRequest, *, _catchup: bool = False):
+    """Launch a native worker fleet for the given passes (run-workers.sh).
+
+    `_catchup` is for `admin_batch_catchup` only: every other caller is
+    refused while a catch-up run is live, because relaunching the `ui` fleet
+    kills the catch-up fleet mid-drain.
+    """
     from . import rerun
     bad = [p for p in req.passes if p not in rerun.ALL_PASSES]
     if bad:
@@ -1469,6 +1481,8 @@ def admin_workers_start(req: WorkersStartRequest):
     if req.stay_alive:
         cmd.append("--stay-alive")
     cmd.append("--sequential" if req.sequential else "--round-robin")
+    if not _catchup and _catchup_run_live():
+        raise HTTPException(409, "a catch-up fleet is running — stop it first")
     try:
         r = subprocess.run(cmd, cwd=_native_repo_dir(), env=_fleet_env(),
                            capture_output=True, text=True, timeout=180)
@@ -1660,6 +1674,10 @@ def admin_batch_launch_fleet(req: BatchLaunchFleetRequest):
     three others) and a round-robin fleet would burn claims on passes that
     cannot produce anything yet.
     """
+    if _catchup_run_live():
+        raise HTTPException(
+            409, "a catch-up fleet is running — it already covers this batch")
+
     from . import batch_advance, web
     from .batch_state import WORKER_PASSES, fleet_launch_passes
 
@@ -1744,15 +1762,167 @@ def admin_batch_launch_fleet(req: BatchLaunchFleetRequest):
             "directory": directory, "jobs": jobs}
 
 
+# ---------------------------------------------------------------------------
+# Batch catch-up (batch catch-up Task 6) — one fleet over every unfinished
+# batch, plus a kick of the NAS-side advance.
+# ---------------------------------------------------------------------------
+#
+# The marker (`batch_catchup_runs`) lives on the authoritative DB; every read
+# and write goes through batch_api's catch-up route functions, which proxy to
+# the NAS in replica mode and touch the local DB otherwise. The fleet itself
+# launches on THIS host (the GPU). A second `run-workers.sh --name ui` kills
+# the running fleet, so the launch refuses on a live marker or a live `ui`
+# pid, and writes the marker BEFORE launching so a double-click sees it.
+
+class BatchCatchupRequest(BaseModel):
+    count: int = 3  # workers per launch (owner's default since 2026-10-03)
+
+
+def _catchup_summary() -> dict:
+    """`GET /api/batches/catchup` from the authoritative DB."""
+    from . import batch_api
+    return batch_api.catchup_summary_endpoint()
+
+
+def _catchup_run_live() -> dict | None:
+    """The live catch-up run marker, or None."""
+    from . import batch_api, ingest_batches
+    if _nas_url():
+        return batch_api._proxy("GET", "/api/batches/catchup").get("run")
+    with batch_api._get_db() as db:
+        return ingest_batches.live_catchup_run(db)
+
+
+def _end_catchup_run(reason: str) -> dict | None:
+    from . import batch_api
+    return batch_api.catchup_end_endpoint(
+        batch_api.CatchupEndRequest(reason=reason)).get("run")
+
+
+def _ui_fleet_alive() -> bool:
+    """Is any pid of this host's `ui` fleet alive? (`run-workers.sh --alive`)
+
+    A timeout reads as alive: the answer only gates a launch that would kill
+    a running fleet, so "unsure" must refuse."""
+    script = _run_workers_script()
+    if not Path(script).exists():
+        return False
+    cmd = ["bash", script, "--native", "--name", _UI_FLEET_NAME, "--alive"]
+    try:
+        r = subprocess.run(cmd, cwd=_native_repo_dir(), env=os.environ.copy(),
+                           capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        logger.warning("run-workers.sh --alive timed out; treating the fleet as alive")
+        return True
+    return r.returncode == 0
+
+
+def _kick_catchup_advance() -> dict:
+    """Start `batch-catchup --apply` on the authoritative host, detached.
+
+    Never raises: a failure is `{"started": False, "reason": ...}`, because
+    the caller has usually already launched a fleet and must say so."""
+    from . import batch_api
+    try:
+        if _nas_url():
+            res = batch_api._proxy("POST", "/api/admin/batch-catchup-kick")
+            return {"started": bool(res.get("started")), "reason": res.get("reason")}
+        if _deploy_mode() == "docker":
+            # `run -d`: the sibling container outlives this request.
+            cmd = ["docker", "compose", "-p", COMPOSE_PROJECT, "-f", COMPOSE_FILE,
+                   "run", "-d", "--rm", "--no-deps", COMPOSE_SERVICE,
+                   "batch-catchup", "--apply"]
+            r = subprocess.run(cmd, cwd=REPO_DIR, env=os.environ.copy(),
+                               capture_output=True, text=True, timeout=120)
+            if r.returncode != 0:
+                return {"started": False,
+                        "reason": f"docker compose run failed: "
+                                  f"{(r.stderr or r.stdout or '').strip()[-500:]}"}
+            return {"started": True, "reason": None}
+        import sys
+        from . import web
+        subprocess.Popen(
+            [sys.executable, "cli.py", "batch-catchup", "--apply", "--db", web._db_path],
+            cwd=_native_repo_dir(), env=os.environ.copy(),
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True)
+        return {"started": True, "reason": None}
+    except Exception as exc:  # noqa: BLE001 — reported, never raised
+        reason = getattr(exc, "detail", None) or str(exc) or type(exc).__name__
+        logger.warning("catch-up kick failed: %s", reason)
+        return {"started": False, "reason": str(reason)}
+
+
+@router.post("/batch-catchup")
+def admin_batch_catchup(req: BatchCatchupRequest):
+    """Launch one catch-up fleet over every unfinished batch, then kick the
+    NAS-side advance. See the section comment for the ordering."""
+    import socket
+    from .batch_state import WORKER_PASSES
+
+    script = _run_workers_script()
+    if not Path(script).exists():
+        raise HTTPException(
+            400,
+            f"this host cannot launch a worker fleet: run-workers.sh not found "
+            f"at {script}. Launch it from the machine with the GPU.")
+
+    s = _catchup_summary()
+    if not s.get("candidates"):
+        raise HTTPException(400, "nothing to catch up")
+    if s.get("run"):
+        raise HTTPException(
+            409, f"a catch-up run is already live ({s['run'].get('run_id')}) — "
+                 f"stop it first")
+    if _ui_fleet_alive():
+        raise HTTPException(409, "a worker fleet is already running on this machine")
+
+    status = s.get("status")
+    passes = list(status.get("passes_needed") or []) if status else list(WORKER_PASSES)
+
+    fleet = run = None
+    if passes:
+        from . import batch_api
+        run = batch_api.catchup_run_endpoint(batch_api.CatchupRunRequest(
+            passes=passes, launched_from=socket.gethostname()))["run"]   # 409 passes through
+        try:
+            fleet = admin_workers_start(WorkersStartRequest(
+                passes=passes, count=req.count, filters={"catchup": True},
+                sequential=True), _catchup=True)
+        except BaseException:
+            try:
+                _end_catchup_run("launch failed")
+            except Exception:  # noqa: BLE001 — the launch error is the one to raise
+                logger.warning("could not end catch-up marker after a failed launch",
+                               exc_info=True)
+            raise
+
+    return {"fleet": fleet, "run": run, "passes": passes,
+            "kick": _kick_catchup_advance()}
+
+
+@router.post("/batch-catchup-kick")
+def admin_batch_catchup_kick():
+    """Run the catch-up advance now (replica: on the NAS). Never raises."""
+    return _kick_catchup_advance()
+
+
 @router.post("/workers/stop")
 def admin_workers_stop():
-    """Stop the /status-launched worker fleet."""
+    """Stop the /status-launched worker fleet, and end a live catch-up run
+    marker (the fleet it described is gone)."""
     script = _run_workers_script()
     if not Path(script).exists():
         raise HTTPException(404, f"run-workers.sh not found: {script}")
     cmd = ["bash", script, "--native", "--name", _UI_FLEET_NAME, "--stop"]
     r = subprocess.run(cmd, cwd=_native_repo_dir(), env=os.environ.copy(),
                        capture_output=True, text=True, timeout=60)
+    if r.returncode == 0:
+        try:
+            _end_catchup_run("stopped")
+        except Exception:  # noqa: BLE001 — the stop succeeded; say so
+            logger.warning("could not end the catch-up run marker after a stop",
+                           exc_info=True)
     return {"ok": r.returncode == 0, "output": ((r.stdout or "") + (r.stderr or ""))[-2000:]}
 
 

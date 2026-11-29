@@ -46,6 +46,9 @@ def _stub_launch(monkeypatch):
     monkeypatch.setattr(A, "_fleet_server_url", lambda: "http://nas:8000")
     monkeypatch.setattr(A, "_native_repo_dir", lambda: ".")
     monkeypatch.setattr(A, "_fleet_env", lambda: {})
+    # No client fixture here, so no test DB: the catch-up guard would open
+    # web._db_path (a relative photo_index.db in the cwd).
+    monkeypatch.setattr(A, "_catchup_run_live", lambda: None)
     return A, calls
 
 
