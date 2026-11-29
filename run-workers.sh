@@ -76,6 +76,9 @@ CATEGORY=""
 VISUAL_TAG=""
 KEYWORD=""
 STYLE_TAG=""
+# --catchup: every photo in an unfinished ingest batch (resolved server-side).
+# Its own scope — exclusive with --directory/--collection/filters/--force.
+CATCHUP=""
 BATCH_SIZE=16
 MODEL_BATCH_SIZE=8
 TTL=30
@@ -110,7 +113,8 @@ LLM_VIDEO_MODEL="${PHOTOSEARCH_LLM_VIDEO_MODEL:-}"
 MODE="auto"               # auto | native | docker
 OLLAMA_HOST_OVERRIDE=""   # --ollama-host: base URL where Ollama is reachable
 NO_OLLAMA=0               # --no-ollama: never auto-start/require an Ollama backend
-ACTION="start"            # start | status | logs | stop | scale
+ACTION="start"            # start | status | logs | stop | scale | alive
+PRINT_SCOPE=""            # --print-scope: print FILTERS_JSON + WORKER_CMD, launch nothing
 SCALE_TARGET=""
 # Fleet instance name. Empty = the default fleet (back-compat). Set via --name to
 # run multiple independent fleets at once (e.g. a CPU text fleet + a GPU vision
@@ -182,6 +186,10 @@ Start workers:
       --keyword TEXT      Filter scope: keyword substring
       --style-tag TAG     Filter scope: VLM style tag (e.g. golden-hour)
                           (--directory / --collection / filters are exclusive)
+      --catchup           Scope: every photo in an unfinished ingest batch
+                          (exclusive with the scopes above and --force)
+      --print-scope       Print FILTERS_JSON= and WORKER_CMD= and exit without
+                          launching (no server contacted)
   -n, --num-workers N     Number of workers (default: 4)
   -m, --memory LIMIT      Memory limit per container, docker mode only (default: 3g)
       --batch-size N      Photos per batch (default: 16)
@@ -225,6 +233,8 @@ Start workers:
 Manage workers:
       --status            Show running workers, remaining queue (scoped to the
                           fleet's --collection/--directory), and progress
+      --alive             Exit 0 if any of the fleet's workers is still running,
+                          1 otherwise (pair with --name)
       --logs              Tail logs from all workers
       --stop              Stop all workers
       --scale N           Adjust fleet to N workers (inherits image + cmd + env
@@ -257,7 +267,7 @@ Ollama note:
   must use the managed container, raise Docker Desktop memory to ~24 GiB for
   the default fleet (4 × 3 GiB + Ollama + daemon). ~16 GiB is too tight.
 EOF
-    exit 0
+    exit "${1:-0}"
 }
 
 # ---------------------------------------------------------------------------
@@ -779,6 +789,32 @@ for a in json.load(sys.stdin):
 # files under $NATIVE_RUNDIR)
 # ---------------------------------------------------------------------------
 
+# Same liveness test --status uses: a worker-*.pid whose pid answers kill -0.
+native_live_count() {
+    local live=0 pidf pid
+    [ -d "$NATIVE_RUNDIR" ] || { echo 0; return; }
+    for pidf in "$NATIVE_RUNDIR"/worker-*.pid; do
+        [ -e "$pidf" ] || continue
+        pid=$(cat "$pidf" 2>/dev/null)
+        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+            live=$((live + 1))
+        fi
+    done
+    echo "$live"
+}
+
+do_alive_native() {
+    [ "$(native_live_count)" -gt 0 ] && exit 0
+    exit 1
+}
+
+do_alive() {
+    local n
+    n=$(docker ps --filter "label=$FLEET_LABEL" --filter status=running -q 2>/dev/null | wc -l | tr -d ' ')
+    [ "${n:-0}" -gt 0 ] && exit 0
+    exit 1
+}
+
 do_status_native() {
     echo "=== Worker Processes (native) ==="
     echo ""
@@ -872,6 +908,8 @@ while [[ $# -gt 0 ]]; do
         --visual-tag)       VISUAL_TAG="$2";       shift 2 ;;
         --keyword)          KEYWORD="$2";          shift 2 ;;
         --style-tag)        STYLE_TAG="$2";        shift 2 ;;
+        --catchup)          CATCHUP="1";           shift ;;
+        --print-scope)      PRINT_SCOPE="1";       shift ;;
         -n|--num-workers)   NUM_WORKERS="$2";      shift 2 ;;
         -m|--memory)        MEM_LIMIT="$2";        shift 2 ;;
         --batch-size)       BATCH_SIZE="$2";       shift 2 ;;
@@ -901,9 +939,10 @@ while [[ $# -gt 0 ]]; do
         --status)           ACTION="status";       shift ;;
         --logs)             ACTION="logs";         shift ;;
         --stop)             ACTION="stop";         shift ;;
+        --alive)            ACTION="alive";        shift ;;
         --scale)            ACTION="scale"; SCALE_TARGET="${2:-}"; shift 2 ;;
         -h|--help)          usage ;;
-        *)  echo "Unknown option: $1" >&2; usage ;;
+        *)  echo "Unknown option: $1" >&2; usage 2 ;;
     esac
 done
 
@@ -944,6 +983,8 @@ NATIVE_RUNDIR="/tmp/photosearch-worker-fleet${FLEET_NAME:+-$FLEET_NAME}"
 case "$ACTION" in
     status) [ "$MODE" = "native" ] && do_status_native || do_status ;;
     logs)   [ "$MODE" = "native" ] && do_logs_native   || do_logs   ;;
+    alive)
+        if [ "$MODE" = "native" ]; then do_alive_native; else do_alive; fi ;;
     stop)
         if [ "$MODE" = "native" ]; then do_stop_native; else do_stop; fi ;;
     scale)
@@ -961,7 +1002,7 @@ esac
 if [ -z "$SERVER" ]; then
     echo "Error: --server is required." >&2
     echo ""
-    usage
+    usage 1
 fi
 
 if [[ "$SERVER" != http://* && "$SERVER" != https://* ]]; then
@@ -987,13 +1028,19 @@ if [ "$_scope_count" -gt 1 ]; then
     echo "Error: --directory, --collection, and the filter flags are mutually exclusive." >&2
     exit 1
 fi
+if [ -n "$CATCHUP" ] && { [ "$_scope_count" -gt 0 ] || [ -n "$FORCE" ]; }; then
+    echo "Error: --catchup cannot be combined with --directory, --collection, the filter flags, or --force." >&2
+    exit 1
+fi
 
 # Serialize the filter set to JSON once (via python3, which is already required)
 # so it can be persisted in the fleet metadata and re-sent to /api/worker/status
 # by --status — otherwise the status view queries unscoped and reports the whole
 # library. Values pass through the environment to survive spaces/quotes safely.
 FILTERS_JSON=""
-if [ -n "$HAS_FILTER" ]; then
+if [ -n "$CATCHUP" ]; then
+    FILTERS_JSON='{"catchup": true}'
+elif [ -n "$HAS_FILTER" ]; then
     FILTERS_JSON=$(
         FROM_DATE="$FROM_DATE" TO_DATE="$TO_DATE" LOCATION="$LOCATION" \
         MIN_QUALITY="$MIN_QUALITY" MIN_AESTHETIC="$MIN_AESTHETIC" CAMERA="$CAMERA" \
@@ -1033,7 +1080,7 @@ WORKER_CMD=(worker --server "$SERVER" --passes "$PASSES"
 [ -n "$COLLECTION" ]   && WORKER_CMD+=(--collection "$COLLECTION")
 [ -n "$FROM_DATE" ]    && WORKER_CMD+=(--from "$FROM_DATE")
 [ -n "$TO_DATE" ]      && WORKER_CMD+=(--to "$TO_DATE")
-for _p in "${PERSONS[@]}"; do WORKER_CMD+=(--person "$_p"); done
+for _p in ${PERSONS[@]+"${PERSONS[@]}"}; do WORKER_CMD+=(--person "$_p"); done
 [ -n "$LOCATION" ]     && WORKER_CMD+=(--location "$LOCATION")
 [ -n "$MIN_QUALITY" ]  && WORKER_CMD+=(--min-quality "$MIN_QUALITY")
 [ -n "$MIN_AESTHETIC" ] && WORKER_CMD+=(--min-aesthetic "$MIN_AESTHETIC")
@@ -1042,6 +1089,7 @@ for _p in "${PERSONS[@]}"; do WORKER_CMD+=(--person "$_p"); done
 [ -n "$VISUAL_TAG" ]   && WORKER_CMD+=(--visual-tag "$VISUAL_TAG")
 [ -n "$KEYWORD" ]      && WORKER_CMD+=(--keyword "$KEYWORD")
 [ -n "$STYLE_TAG" ]    && WORKER_CMD+=(--style-tag "$STYLE_TAG")
+[ -n "$CATCHUP" ]      && WORKER_CMD+=(--catchup)
 [ -n "$FORCE" ]        && WORKER_CMD+=(--force)
 [ -n "$STAY_ALIVE" ]   && WORKER_CMD+=(--stay-alive)
 # Always explicit: --sequential is understood by every worker image, while
@@ -1069,6 +1117,15 @@ if [ -n "$HAS_FILTER" ]; then
     [ -n "$KEYWORD" ] && _fparts+=("keyword $KEYWORD")
     [ -n "$STYLE_TAG" ] && _fparts+=("style-tag $STYLE_TAG")
     _IFS_SAVE="$IFS"; IFS=", "; SCOPE=" (filter: ${_fparts[*]})"; IFS="$_IFS_SAVE"
+fi
+if [ -n "$CATCHUP" ]; then SCOPE=" (catch-up: every unfinished batch)"; fi
+
+# --print-scope: show what the fleet WOULD be scoped to and stop — before any
+# pid, image or launch work, and without contacting the server.
+if [ -n "$PRINT_SCOPE" ]; then
+    echo "FILTERS_JSON=$FILTERS_JSON"
+    echo "WORKER_CMD=${WORKER_CMD[*]}"
+    exit 0
 fi
 
 # ---------------------------------------------------------------------------

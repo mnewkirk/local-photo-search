@@ -5398,6 +5398,10 @@ def stack(db, collection_id, expand_stacks, time_window, clip_threshold, directo
               help="Filter scope: free-form keyword substring.")
 @click.option("--style-tag", default=None,
               help="Filter scope: VLM style tag (e.g. golden-hour).")
+@click.option("--catchup", is_flag=True,
+              help="Scope work to every photo in an unfinished ingest batch "
+                   "(resolved server-side). Exclusive with --collection, "
+                   "--directory, the filter flags and --force.")
 @click.option("--batch-size", default=16, show_default=True, help="Photos per batch.")
 @click.option("--model-batch-size", default=8, show_default=True,
               help="Batch size for model inference (CLIP, quality).")
@@ -5438,7 +5442,7 @@ def stack(db, collection_id, expand_stacks, time_window, clip_threshold, directo
                    "Studio PHOTOSEARCH_LLM_VIDEO_MODEL decides, with no fallback).")
 def worker(server, passes, collection_id, directory,
            date_from, date_to, persons, location, min_quality, min_aesthetic,
-           camera, category, visual_tag, keyword, style_tag,
+           camera, category, visual_tag, keyword, style_tag, catchup,
            batch_size, model_batch_size, ttl,
            one_shot, stay_alive, sequential, dry_run, force, describe_model, tags_model, verify_model,
            category_content_model, category_visual_model, keywords_model,
@@ -5501,6 +5505,15 @@ def worker(server, passes, collection_id, directory,
     if style_tag:
         filters["style_tag"] = style_tag
     filters = filters or None
+
+    if catchup:
+        # Batch catch-up is its own scope: combining it would either be
+        # refused by the server (400) or, worse, narrow it silently.
+        if collection_id is not None or directory is not None or filters is not None or force:
+            click.echo("Error: --catchup cannot be combined with --collection, --directory, "
+                       "the filter flags, or --force.", err=True)
+            raise SystemExit(1)
+        filters = {"catchup": True}
 
     scopes = [s for s in (collection_id is not None, directory is not None, filters is not None) if s]
     if len(scopes) > 1:

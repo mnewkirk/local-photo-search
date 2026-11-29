@@ -1362,8 +1362,16 @@ _FILTER_FLAG = {
 
 
 def _filters_to_worker_flags(filters: dict) -> list[str]:
-    """Turn a structured filter dict into run-workers.sh CLI flags."""
+    """Turn a structured filter dict into run-workers.sh CLI flags.
+
+    A key this does not know maps to nothing — `admin_workers_start` refuses
+    a non-empty filter dict that yields no flags, so an unknown key can never
+    turn into a whole-library fleet."""
     flags: list[str] = []
+    # Batch catch-up: every photo in an unfinished ingest batch. A boolean
+    # flag, resolved server-side (worker_api._resolve_scope_ids).
+    if filters.get("catchup"):
+        flags.append("--catchup")
     for name in filters.get("people") or []:
         name = str(name).strip()
         if name:
@@ -1429,6 +1437,19 @@ def admin_workers_start(req: WorkersStartRequest):
     cmd = ["bash", script, "--native", "--name", _UI_FLEET_NAME,
            "-s", _fleet_server_url(), "-p", ",".join(passes), "-n", str(n)]
     filter_flags = _filters_to_worker_flags(req.filters) if req.filters else []
+    # Filters that map to no flag would launch the fleet over the WHOLE
+    # library — the opposite of what a scoped request asked for.
+    if req.filters and not filter_flags:
+        raise HTTPException(
+            400, "filters given but none map to a worker flag — refusing an unscoped fleet")
+    # A partly-known dict is the same hole one key at a time: the unknown key
+    # would be dropped and the fleet would run wider than asked.
+    unknown = sorted(k for k in (req.filters or {})
+                     if k not in _FILTER_FLAG and k not in ("people", "catchup"))
+    if unknown:
+        raise HTTPException(400, f"unknown filter key(s): {', '.join(unknown)}")
+    if "--catchup" in filter_flags and len(filter_flags) > 1:
+        raise HTTPException(400, "catchup cannot be combined with other filters")
     # The three scope kinds are mutually exclusive (see WorkersStartRequest) —
     # checked here, not in a pydantic validator, so the response is a clear
     # 400 rather than a bare 422.

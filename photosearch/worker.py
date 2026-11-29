@@ -222,6 +222,21 @@ def _flush_caches() -> None:
         pass
 
 
+# worker_api answers 404 with this detail when a catch-up claim/status finds no
+# unfinished batch left: for a catch-up fleet that is "done", not a failure.
+CATCHUP_DONE_DETAIL = "No unfinished batches to catch up"
+CATCHUP_UNCONFIRMED = "server did not confirm the catch-up scope — refusing to claim"
+
+
+class CatchupComplete(RuntimeError):
+    """The server has no unfinished batch left to catch up (404)."""
+
+
+def _raise_if_catchup_done(r) -> None:
+    if r.status_code == 404 and CATCHUP_DONE_DETAIL in (r.text or ""):
+        raise CatchupComplete(CATCHUP_DONE_DETAIL)
+
+
 def _retry(fn, max_retries=5, base_delay=5, label="request"):
     """Retry a callable on transient network errors (sleep/wake recovery).
 
@@ -314,6 +329,7 @@ class WorkerClient:
         if filters:
             payload["filters"] = filters
         r = self._request("POST", f"{self.server_url}/api/worker/claim-batch", json=payload, timeout=30)
+        _raise_if_catchup_done(r)
         if not r.ok:
             detail = r.text[:200] if r.text else r.reason
             raise RuntimeError(f"claim-batch failed ({r.status_code}): {detail}")
@@ -380,6 +396,7 @@ class WorkerClient:
         if filters:
             params["filters"] = json.dumps(filters)
         r = self.session.get(f"{self.server_url}/api/worker/status", params=params, timeout=60)
+        _raise_if_catchup_done(r)
         r.raise_for_status()
         return r.json()
 
@@ -1858,6 +1875,10 @@ def run_worker(
                    else f"filters {filters}" if filters
                    else "all photos")
 
+    # The server 400s clear-pass with catchup; refuse before touching it.
+    if force and filters and filters.get("catchup"):
+        raise SystemExit("--force cannot be combined with the catch-up scope")
+
     # Force mode: clear existing data for the requested passes
     if force:
         if collection_id is None and directory is None and not filters:
@@ -1870,14 +1891,34 @@ def run_worker(
                                      directory=directory, filters=filters)
             print(f"  Cleared {resp['cleared']} entries across {resp['photo_count']} photos.")
 
+    # Catch-up fleet: the initial status call is the scope handshake. An old
+    # server would ignore the `catchup` key and resolve the request to the
+    # WHOLE library, so it must succeed AND echo the scope before any claim.
+    # A 404 "No unfinished batches" here means there is nothing to do.
+    if filters and filters.get("catchup"):
+        try:
+            status = _retry(lambda: client.get_status(
+                collection_id=collection_id, directory=directory, passes=passes,
+                filters=filters,
+            ), label="status")
+        except CatchupComplete:
+            print(f"\n{CATCHUP_DONE_DETAIL} — nothing to do.")
+            return
+        except Exception as e:
+            print(f"Error: catch-up status call failed: {e}", file=sys.stderr)
+            raise SystemExit(CATCHUP_UNCONFIRMED)
+        if status.get("scope") != "catchup":
+            raise SystemExit(CATCHUP_UNCONFIRMED)
+
     # Show initial status — informational only, non-fatal. Under concurrent
     # worker startup the status endpoint can be slow (counts scan the library),
     # so we don't want a timeout here to prevent the worker from proceeding.
     try:
-        status = client.get_status(
-            collection_id=collection_id, directory=directory, passes=passes,
-            filters=filters,
-        )
+        if not (filters and filters.get("catchup")):
+            status = client.get_status(
+                collection_id=collection_id, directory=directory, passes=passes,
+                filters=filters,
+            )
         print(f"\nQueue depth:")
         for pass_type, count in status["queue_depth"].items():
             if pass_type in passes:
@@ -2223,6 +2264,10 @@ def run_worker(
                 print(f"\nOne-shot mode: processed {total_processed} photos total.")
                 break
 
+    except CatchupComplete:
+        # Only a catch-up claim can raise this: every unfinished batch is done.
+        print(f"\n{CATCHUP_DONE_DETAIL} — catch-up complete. "
+              f"Processed {total_processed} photos total.")
     except KeyboardInterrupt:
         print(f"\n\nInterrupted. Processed {total_processed} photos total.")
     finally:
