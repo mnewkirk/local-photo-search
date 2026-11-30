@@ -622,8 +622,8 @@ class Recorder:
     call time) and the per-attempt hook, for one production call.
 
     Production code turns transport failures into answers: `describe_photo`
-    returns None, `llm_verify_description` returns [] (== "ALL CORRECT"), the
-    text extractors return None. `check(result)` raises TransportError when no
+    returns None and the text extractors return None
+    (`llm_verify_description` raises instead). `check(result)` raises TransportError when no
     call was answered, so none of those get cached.
 
     `calls` = [{"model", "role", "attempts": [...], "raw" | "error"}]."""

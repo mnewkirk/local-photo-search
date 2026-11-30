@@ -223,14 +223,18 @@ def check_one(path, text, emb, nominal, mode, checker=None):
             chk = checker(path, text, emb, nominal, mode == "llm")
         except describe.UnusableAnswer as e:
             # The model answered, but no verdict can be stored (cut off at
-            # the token limit): production records a failure row. Cached, so
-            # it COUNTS in the denominators instead of silently shrinking them.
+            # the token limit, or empty): production records a failure row.
+            # Cached, so it COUNTS in the denominators instead of silently
+            # shrinking them.
             return {"stage": "unusable", "unusable": str(e), "flagged": [], "raw_wrong": [],
                     "latency_s": round(time.time() - t0, 3), "attempts": rec.attempts()}
+        except Exception as e:
+            # A dead backend says nothing about the photo: never cached.
+            raise me.TransportError(f"llm_verify_description: "
+                                    f"{e.__class__.__name__}: {e}") from e
     latency = time.time() - t0
-    # llm_verify_description returns [] on ANY error — the same as "ALL
-    # CORRECT". A cleared result whose call errored is a dead backend, not a
-    # verdict, and must not be cached as a perfect false-rejection score.
+    # Belt and braces: a cleared result whose last call errored is a dead
+    # backend, not a verdict, and must not be cached as a perfect score.
     rec.check(chk["stage"] == "llm_cleared", "llm_verify_description")
     raw = (rec.calls[-1].get("raw") if rec.calls else None) or ""
     raw_wrong = [m.group(1).strip() for m in re.finditer(r"(?im)^\s*WRONG:\s*(.+)$", raw)]

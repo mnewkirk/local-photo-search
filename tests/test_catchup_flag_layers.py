@@ -188,6 +188,7 @@ def _drive(monkeypatch, tmp_path, session, passes=("clip",)):
 
     class _HB:
         def __init__(self, *a, **k): pass
+        claim_lapsed = False
         def start(self): pass
         def stop(self): pass
     monkeypatch.setattr(W, "_ClaimHeartbeat", _HB)

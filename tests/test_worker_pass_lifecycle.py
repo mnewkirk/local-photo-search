@@ -54,10 +54,11 @@ class FakeClient:
         return {}
 
     def submit_results(self, batch_id, pass_type, **kw):
+        self.submitted = getattr(self, "submitted", []) + [batch_id]
         return {"written": 1, "processed": 1}
 
 
-def run(batches, monkeypatch, tmp_path, fail_first=None, **kwargs):
+def run(batches, monkeypatch, tmp_path, fail_first=None, hb_lapsed=False, **kwargs):
     client = FakeClient(batches, fail_first=fail_first)
     monkeypatch.setattr(W, "WorkerClient", lambda *a, **k: client)
     monkeypatch.setattr(W, "_download_batch", lambda c, photos, d: {p["id"]: "x" for p in photos})
@@ -71,12 +72,22 @@ def run(batches, monkeypatch, tmp_path, fail_first=None, **kwargs):
 
     class _HB:
         def __init__(self, *a, **k): pass
+        claim_lapsed = hb_lapsed
         def start(self): pass
         def stop(self): pass
     monkeypatch.setattr(W, "_ClaimHeartbeat", _HB)
 
     W.run_worker(server="http://fake", passes=list(batches), **kwargs)
     return client
+
+
+def test_a_lapsed_claim_still_submits_and_says_so(monkeypatch, tmp_path, capsys):
+    """submit-results accepts late results, so a lapsed claim is no reason to
+    throw the work away; but another worker may have redone the photos, and
+    the log must say so rather than carry on silently."""
+    c = run({"clip": 1}, monkeypatch, tmp_path, hb_lapsed=True)
+    assert c.submitted == ["b0001"]
+    assert "lapsed during processing" in capsys.readouterr().out
 
 
 def test_exits_once_every_pass_is_drained(monkeypatch, tmp_path):
@@ -244,6 +255,7 @@ def test_contended_response_does_not_retire_a_pass(monkeypatch, tmp_path):
 
     class _HB:
         def __init__(self, *a, **k): pass
+        claim_lapsed = False
         def start(self): pass
         def stop(self): pass
     monkeypatch.setattr(W, "_ClaimHeartbeat", _HB)

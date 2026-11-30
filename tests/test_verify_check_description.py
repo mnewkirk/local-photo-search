@@ -27,7 +27,10 @@ def stubs(monkeypatch):
 
     def chat(*a, **kw):
         state["llm_calls"] += 1
-        return state["llm"].pop(0)
+        nxt = state["llm"].pop(0)
+        if isinstance(nxt, BaseException):
+            raise nxt
+        return nxt
     monkeypatch.setattr(describe, "_ollama_chat_with_retry", chat)
     return state
 
@@ -99,3 +102,53 @@ def test_worker_statuses_are_unchanged(stubs, monkeypatch, capsys):
     assert json.loads(out[0]["hallucination_flags"])[0]["noun"] == "dog"   # clip flag kept
     assert json.loads(out[1]["hallucination_flags"]) == [{"noun": "dog", "llm_says": "NO"}]
     assert out[1]["description"] == "A clean redo."
+
+
+# ---------------------------------------------------------------------------
+# No answer is never "ALL CORRECT"
+#
+# llm_verify_description used to return [] on any error or empty answer, and
+# [] means ALL CORRECT: a dead backend stamped every photo it touched
+# verified. The worker must defer a transport failure and report anything
+# else as a failure row, never a pass.
+# ---------------------------------------------------------------------------
+
+def _worker_verify(stubs, monkeypatch, llm_answer):
+    import requests
+    from photosearch import worker as W
+    monkeypatch.setattr(describe, "check_available", lambda model: None)
+
+    class Client:
+        def get_photo_detail(self, pid):
+            return {"description": "A boat and a dog.", "tags": "[]",
+                    "clip_embedding": None}           # straight to the LLM
+
+    stubs["llm"] = [llm_answer]
+    out = W._process_verify([({"id": 7, "filename": "a.jpg"}, "/x/a.jpg")],
+                            client=Client())
+    return W._submit_kwargs("verify_results", out)
+
+
+def test_a_dead_backend_defers_instead_of_passing(stubs, monkeypatch):
+    import requests
+    kw = _worker_verify(stubs, monkeypatch,
+                        requests.exceptions.ConnectionError("refused"))
+    assert kw["verify_results"] == [] and not kw.get("failures")
+
+
+@pytest.mark.parametrize("answer", [
+    RuntimeError("LM Studio 500: model crashed"),
+    "",
+    None,
+])
+def test_no_verdict_is_a_failure_row_not_a_pass(stubs, monkeypatch, answer):
+    kw = _worker_verify(stubs, monkeypatch, answer)
+    assert kw["verify_results"] == []
+    assert [f["photo_id"] for f in kw["failures"]] == [7]
+
+
+@pytest.mark.parametrize("answer", [ConnectionError("refused"), "", None])
+def test_check_description_never_clears_without_an_answer(stubs, answer):
+    stubs["llm"] = [answer]
+    with pytest.raises(Exception):
+        verify.check_description("x.jpg", "A dog.", [], None)

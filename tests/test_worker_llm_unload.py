@@ -173,6 +173,7 @@ def test_sequential_fleet_unloads_each_model_as_its_passes_finish(monkeypatch, t
 
     class _HB:
         def __init__(self, *a, **k): pass
+        claim_lapsed = False
         def start(self): pass
         def stop(self): pass
     monkeypatch.setattr(W, "_ClaimHeartbeat", _HB)

@@ -327,6 +327,12 @@ def llm_verify_description(
     Returns:
         List of confirmed hallucinations:
           [{"noun": str, "llm_says": "NO"}, ...]
+        An empty list means the model answered ALL CORRECT.
+
+    Raises:
+        UnusableAnswer: the model gave no usable verdict (empty, cut off).
+        Any error from the chat call (connection refused, timeout, ...).
+        Never returns [] for a failure: that would stamp the photo verified.
     """
     from .describe import UnusableAnswer, _ollama_chat_with_retry
 
@@ -342,27 +348,24 @@ def llm_verify_description(
 
     logger.info("  LLM verify prompt:\n%s", prompt)
 
-    try:
-        response = _ollama_chat_with_retry(
-            model=model,
-            messages=[{
-                "role": "user",
-                "content": prompt,
-                "images": [str(image_path)],
-            }],
-            role="verify",
-        )
-    except UnusableAnswer:
-        # A verdict cut off at the token limit is not a verdict. Returning []
-        # here would read as "ALL CORRECT" and stamp the photo verified; the
-        # worker turns this into a failure row (one attempt + index_errors).
-        raise
-    except Exception as e:
-        logger.warning("LLM verify failed for %s: %s", image_path, e)
-        return []
+    # No answer is never a verdict. [] means "ALL CORRECT" and stamps the
+    # photo verified, so every failure propagates: a cut-off answer
+    # (UnusableAnswer) and anything else the call raises. The worker defers
+    # transport errors (worker._TRANSIENT) and reports the rest as a failure
+    # row; verify_photos logs and skips. Returning [] here once let a dead
+    # backend mark every photo it touched as verified.
+    response = _ollama_chat_with_retry(
+        model=model,
+        messages=[{
+            "role": "user",
+            "content": prompt,
+            "images": [str(image_path)],
+        }],
+        role="verify",
+    )
 
-    if not response:
-        return []
+    if not response or not response.strip():
+        raise UnusableAnswer("verify: the model returned no answer")
 
     logger.info("  LLM raw response:\n%s", response.strip())
 
@@ -595,8 +598,9 @@ def verify_photo(
                      len(confirmed),
                      ", ".join(c["noun"] for c in confirmed) if confirmed else "(none)")
     else:
-        logger.warning("Photo file not found for LLM verify: %s", filepath)
-        confirmed = []
+        # CLIP flagged something and the LLM cannot look: no verdict. Saving
+        # 'pass' here would mark an unchecked photo verified.
+        raise FileNotFoundError(f"photo file not found for LLM verify: {filepath}")
 
     if not confirmed:
         # LLM says description is correct — pass
@@ -778,8 +782,6 @@ def verify_photos(
 
     stats = {"total": total, "checked": 0, "passed": 0, "failed": 0, "regenerated": 0}
 
-    from .describe import UnusableAnswer
-
     for i, photo in enumerate(photos):
         pid = photo["id"]
         fname = photo.get("filename", f"id={pid}")
@@ -796,11 +798,12 @@ def verify_photos(
                 auto_regenerate=auto_regenerate,
                 llm_all=llm_all,
             )
-        except UnusableAnswer as e:
-            # No verdict (cut off at the token limit). Leave the photo
-            # unverified so a later run picks it up; never record a pass.
-            print(f"skipped — {e}")
-            db.log_error("verify", photo.get("filepath") or str(pid), str(e))
+        except Exception as e:
+            # No verdict (cut off, empty, or the backend failed). Leave the
+            # photo unverified so a later run picks it up; never record a pass.
+            msg = str(e) or type(e).__name__
+            print(f"skipped — {msg}")
+            db.log_error("verify", photo.get("filepath") or str(pid), msg)
             continue
 
         stats["checked"] += 1

@@ -339,18 +339,21 @@ class TestLlmVerifyDescription:
         mock_chat.assert_not_called()
 
     @patch("photosearch.describe._ollama_chat_with_retry")
-    def test_ollama_failure_returns_empty(self, mock_chat):
-        """If Ollama raises an exception, should return empty list gracefully."""
-        mock_chat.side_effect = Exception("Connection refused")
-        result = llm_verify_description("/fake/photo.jpg", "A dog", ["dog"])
-        assert result == []
+    def test_backend_failure_propagates(self, mock_chat):
+        """A failed call is not a verdict: [] would read as ALL CORRECT and
+        stamp the photo verified. The error must reach the caller."""
+        mock_chat.side_effect = ConnectionError("Connection refused")
+        with pytest.raises(ConnectionError):
+            llm_verify_description("/fake/photo.jpg", "A dog", ["dog"])
 
     @patch("photosearch.describe._ollama_chat_with_retry")
-    def test_none_response_returns_empty(self, mock_chat):
-        """If Ollama returns None, should return empty list."""
-        mock_chat.return_value = None
-        result = llm_verify_description("/fake/photo.jpg", "A dog", [])
-        assert result == []
+    def test_no_answer_is_unusable_not_all_correct(self, mock_chat):
+        """An empty or missing answer is no verdict, not ALL CORRECT."""
+        from photosearch.describe import UnusableAnswer
+        for answer in (None, "", "   "):
+            mock_chat.return_value = answer
+            with pytest.raises(UnusableAnswer):
+                llm_verify_description("/fake/photo.jpg", "A dog", [])
 
     @patch("photosearch.describe._ollama_chat_with_retry")
     def test_sentence_wrong_line_reduced_to_noun(self, mock_chat):
@@ -660,6 +663,31 @@ class TestVerifyPhotos:
         stats = verify_photos(batch_db, photos=photos)
         assert stats["checked"] == 3
         assert stats["total"] == 3
+
+    @pytest.mark.parametrize("cause", ["backend_down", "file_missing"])
+    @patch("photosearch.verify.clip_score_tags", return_value=[])
+    @patch("photosearch.verify.clip_score_description")
+    def test_no_verdict_leaves_the_photo_unverified(self, mock_desc, _tags,
+                                                    batch_db, tmp_path, cause):
+        """CLIP flagged a noun and the LLM could not answer (backend down, or
+        the original is missing): the photo must stay unverified for a later
+        run, never be stamped 'pass'."""
+        mock_desc.return_value = [{"noun": "unicorn", "similarity": 0.01},
+                                  {"noun": "dog", "similarity": 0.35}]
+        pid = batch_db._test_pids[0]
+        photo = dict(batch_db.conn.execute(
+            "SELECT * FROM photos WHERE id = ?", (pid,)).fetchone())
+        if cause == "file_missing":
+            (tmp_path / photo["filepath"]).unlink()
+        with patch("photosearch.verify.llm_verify_description",
+                   side_effect=ConnectionError("refused")) as llm:
+            stats = verify_photos(batch_db, photos=[photo])
+        assert llm.called == (cause == "backend_down")
+        assert stats["checked"] == 0 and stats["passed"] == 0
+        row = batch_db.conn.execute(
+            "SELECT verification_status, verified_at FROM photos WHERE id = ?",
+            (pid,)).fetchone()
+        assert row["verification_status"] is None and row["verified_at"] is None
 
     @patch("photosearch.clip_embed.embed_text")
     def test_batch_returns_zero_when_empty(self, mock_embed, batch_db):

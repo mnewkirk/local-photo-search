@@ -313,8 +313,8 @@ def test_ffprobe_hostname_is_rewritten_to_an_ip(monkeypatch):
     run_ffprobe must hand it an IP literal, never the hostname, with
     scheme/port/path/query unchanged."""
     def fake_getaddrinfo(host, *a, **kw):
-        assert host == "dxp4800-f976"
-        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.1.237", 0))]
+        assert host == "nas.example"
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.7", 0))]
     monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
 
     seen = {}
@@ -322,11 +322,11 @@ def test_ffprobe_hostname_is_rewritten_to_an_ip(monkeypatch):
     def fake(cmd, **kw):
         seen["cmd"] = cmd
         return subprocess.CompletedProcess(cmd, 0, json.dumps(_fx("kodak_pixpro")), "")
-    VP.run_ffprobe("http://dxp4800-f976:8000/api/photos/9/full?purpose=worker",
+    VP.run_ffprobe("http://nas.example:8000/api/photos/9/full?purpose=worker",
                    ffprobe="ffprobe", run=fake)
     url = seen["cmd"][-1]
-    assert url == "http://192.168.1.237:8000/api/photos/9/full?purpose=worker"
-    assert "dxp4800-f976" not in url
+    assert url == "http://203.0.113.7:8000/api/photos/9/full?purpose=worker"
+    assert "nas.example" not in url
 
 
 def test_ffprobe_hostname_unresolvable_is_transport_not_tool_error(monkeypatch):
@@ -337,13 +337,13 @@ def test_ffprobe_hostname_unresolvable_is_transport_not_tool_error(monkeypatch):
     monkeypatch.setattr(socket, "getaddrinfo", fail_getaddrinfo)
 
     with pytest.raises(VP.ProbeTransportError):
-        VP.run_ffprobe("http://dxp4800-f976:8000/api/photos/9/full?purpose=worker",
+        VP.run_ffprobe("http://nas.example:8000/api/photos/9/full?purpose=worker",
                        ffprobe="ffprobe",
                        run=lambda cmd, **kw: pytest.fail("ffprobe should not run"))
 
 
 def test_ip_literal_url_is_left_alone():
-    assert VD.ffmpeg_url("http://192.168.1.237:8000/x?y=1") == "http://192.168.1.237:8000/x?y=1"
+    assert VD.ffmpeg_url("http://203.0.113.7:8000/x?y=1") == "http://203.0.113.7:8000/x?y=1"
     assert VD.ffmpeg_url("/local/path/video.mov") == "/local/path/video.mov"
 
 

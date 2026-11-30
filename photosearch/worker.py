@@ -419,8 +419,12 @@ class WorkerClient:
         r.raise_for_status()
         return r.json()
 
-    def renew_claim(self, batch_id: str, ttl_minutes: int = 30) -> bool:
-        """Extend a claim's TTL (heartbeat). Returns True on success."""
+    def renew_claim(self, batch_id: str, ttl_minutes: int = 30) -> str:
+        """Extend a claim's TTL (heartbeat).
+
+        Returns RENEW_OK, RENEW_GONE (410: the claim expired or was cleared,
+        so renewing again is pointless) or RENEW_FAILED (could not reach the
+        server, or any other answer: worth retrying)."""
         try:
             r = self._request(
                 "POST",
@@ -428,9 +432,11 @@ class WorkerClient:
                 json={"batch_id": batch_id, "ttl_minutes": ttl_minutes},
                 timeout=30,
             )
-            return r.ok
         except Exception:
-            return False
+            return RENEW_FAILED
+        if r.ok:
+            return RENEW_OK
+        return RENEW_GONE if r.status_code == 410 else RENEW_FAILED
 
     def get_photo_detail(self, photo_id: int) -> Optional[dict]:
         """Get photo metadata + CLIP embedding for verify pass."""
@@ -444,8 +450,23 @@ class WorkerClient:
         return r.json()
 
 
+# WorkerClient.renew_claim answers.
+RENEW_OK = "ok"
+RENEW_GONE = "gone"
+RENEW_FAILED = "failed"
+
+
 class _ClaimHeartbeat:
-    """Background thread that periodically renews a worker claim to prevent expiry."""
+    """Background thread that periodically renews a worker claim to prevent expiry.
+
+    `claim_lapsed` is True once the server said the claim is gone (410), or
+    after 3 consecutive failed beats (each retried once). The worker still
+    submits — submit-results accepts results for an expired claim — but the
+    photos may have been re-claimed and redone by another worker meanwhile,
+    and the log says so.
+    """
+
+    MAX_FAILED_BEATS = 3
 
     def __init__(self, client: WorkerClient, batch_id: str, ttl_minutes: int):
         self._client = client
@@ -453,9 +474,15 @@ class _ClaimHeartbeat:
         self._ttl_minutes = ttl_minutes
         # Renew at 40% of TTL, capped at 120s so even short jobs get heartbeats
         self._interval = max(30, min(ttl_minutes * 60 * 0.4, 120))
+        self._retry_delay = 5
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
-        self.healthy = True  # False if renewal has failed repeatedly
+        self.healthy = True   # False after MAX_FAILED_BEATS failed beats in a row
+        self.gone = False     # the server answered 410: the claim no longer exists
+
+    @property
+    def claim_lapsed(self) -> bool:
+        return self.gone or not self.healthy
 
     def start(self):
         self._thread.start()
@@ -467,21 +494,26 @@ class _ClaimHeartbeat:
     def _run(self):
         consecutive_failures = 0
         while not self._stop.wait(self._interval):
-            ok = self._client.renew_claim(self._batch_id, self._ttl_minutes)
-            if ok:
+            ans = self._client.renew_claim(self._batch_id, self._ttl_minutes)
+            if ans == RENEW_FAILED:
+                # Retry once after a short delay before counting a failure
+                if self._stop.wait(self._retry_delay):
+                    return
+                ans = self._client.renew_claim(self._batch_id, self._ttl_minutes)
+            if ans == RENEW_OK:
                 consecutive_failures = 0
+                self.healthy = True
                 print(f"  ♻ Renewed claim {self._batch_id[:8]}... (next in {self._interval:.0f}s)")
+            elif ans == RENEW_GONE:
+                self.gone = True
+                print(f"  ⚠ Claim {self._batch_id[:8]}... expired on the server — "
+                      f"another worker may re-claim these photos; finishing anyway")
+                return
             else:
-                # Retry once after a short delay before giving up
-                if not self._stop.wait(5):
-                    ok = self._client.renew_claim(self._batch_id, self._ttl_minutes)
-                if ok:
-                    consecutive_failures = 0
-                    print(f"  ♻ Renewed claim {self._batch_id[:8]}... (retry succeeded)")
-                else:
-                    consecutive_failures += 1
-                    self.healthy = consecutive_failures < 3
-                    print(f"  ⚠ Failed to renew claim {self._batch_id[:8]}... ({consecutive_failures} consecutive failures)")
+                consecutive_failures += 1
+                self.healthy = consecutive_failures < self.MAX_FAILED_BEATS
+                print(f"  ⚠ Failed to renew claim {self._batch_id[:8]}... "
+                      f"({consecutive_failures} consecutive failures)")
 
     def __enter__(self):
         self.start()
@@ -2175,6 +2207,11 @@ def run_worker(
 
                 # Stop heartbeat before submit (no longer needed)
                 heartbeat.stop()
+                if heartbeat.claim_lapsed:
+                    # submit-results accepts late results, so submit anyway;
+                    # but the photos were claimable by others meanwhile.
+                    print(f"  ⚠ Claim {batch_id[:8]}... lapsed during processing — "
+                          f"submitting anyway; another worker may have redone these photos")
 
                 # Submit (with retry — this is where sleep/wake crashes hit)
                 print(f"  Submitting results...")
