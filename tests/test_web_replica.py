@@ -86,6 +86,32 @@ def test_nas_fetch_failure_maps_to_502(client, monkeypatch):
     assert r.status_code == 502
 
 
+def test_nas_html_answer_is_not_cached(replica_client, monkeypatch):
+    """A NAS answering with its HTML page (restart/deploy) must not be cached
+    as the thumbnail — on 2026-07-14 that left 757 replica tiles broken."""
+    pid = _first_photo_id(replica_client)
+    thumb = os.path.join(web._ensure_thumb_dir(), f"{pid}_thumb.jpg")
+    if os.path.exists(thumb):
+        os.unlink(thumb)
+    monkeypatch.setattr(web, "_fetch_from_nas",
+                        lambda photo_id, kind, timeout=30.0: b"<!DOCTYPE html><html>")
+    r = replica_client.get(f"/api/photos/{pid}/thumbnail")
+    assert r.status_code == 502
+    assert not os.path.exists(thumb)
+
+
+def test_poisoned_cached_thumbnail_is_dropped_and_refetched(replica_client):
+    pid = _first_photo_id(replica_client)
+    thumb = os.path.join(web._ensure_thumb_dir(), f"{pid}_thumb.jpg")
+    with open(thumb, "wb") as fh:
+        fh.write(b"<!DOCTYPE html><html><title>Photo Search</title>")
+    replica_client._fetched["calls"].clear()
+    r = replica_client.get(f"/api/photos/{pid}/thumbnail")
+    assert r.status_code == 200
+    assert r.content[:3] == b"\xff\xd8\xff"
+    assert (pid, "thumbnail") in replica_client._fetched["calls"]
+
+
 def test_no_nas_url_still_404s(client, monkeypatch):
     # Without replica mode, a missing original is a plain 404 (unchanged).
     monkeypatch.setattr(web, "_nas_url", None)

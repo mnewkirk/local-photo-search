@@ -376,3 +376,7 @@ face work is overwritten by the next replica sync.
 
 Module: `photosearch/maintenance_sync.py`. Spec:
 `docs/superpowers/specs/2026-07-17-maintenance-push-up-design.md`.
+
+### Replica cached HTML as thumbnails (2026-11-29)
+
+757 replica `thumbnails/{id}_thumb.jpg` files were the NAS's HTML page (`<!DOCTYPE html>`), all written 2026-07-14 — the NAS answered thumbnail fetches with a 200 HTML page (likely mid restart/deploy) and `_cache_bytes_atomic` cached whatever came back, so those tiles stayed broken (found via photo 217980 in collection 98). Previews and face crops were clean. `_cache_bytes_atomic` now refuses non-image bytes (→ 502, browser retries) and `_cached_image` drops a non-image cache hit and re-fetches. The 757 files were deleted on the desktop.

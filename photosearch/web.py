@@ -318,6 +318,26 @@ def _ensure_face_crop_dir():
     return _face_crop_dir
 
 
+def _cached_image(path: str) -> bool:
+    """True if `path` is a cached image. A cached file that is not one (an
+    HTML error page cached before `_cache_bytes_atomic` checked) is deleted,
+    so the caller regenerates or re-fetches it instead of serving it."""
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(16)
+    except OSError:
+        return False
+    from .index import _image_header_ok
+    if _image_header_ok(head):
+        return True
+    logger.warning("dropping non-image cache file %s (%r)", path, head[:15])
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+    return False
+
+
 def _get_or_create_preview(photo: dict) -> str:
     """Return path to a cached mid-quality preview, generating it if needed.
 
@@ -331,7 +351,7 @@ def _get_or_create_preview(photo: dict) -> str:
     photo_id = photo["id"]
     preview_path = os.path.join(preview_dir, f"{photo_id}_preview.jpg")
 
-    if os.path.exists(preview_path):
+    if _cached_image(preview_path):
         return preview_path
 
     filepath = photo.get("_resolved_filepath") or photo.get("filepath", "")
@@ -358,7 +378,7 @@ def _get_or_create_thumbnail(photo: dict) -> str:
     photo_id = photo["id"]
     thumb_path = os.path.join(thumb_dir, f"{photo_id}_thumb.jpg")
 
-    if os.path.exists(thumb_path):
+    if _cached_image(thumb_path):
         return thumb_path
 
     filepath = photo.get("_resolved_filepath") or photo.get("filepath", "")
@@ -416,7 +436,16 @@ def _nas_json(method: str, path: str, body: Optional[dict] = None,
 
 
 def _cache_bytes_atomic(path: str, data: bytes) -> None:
-    """Write bytes to a cache path atomically (tmp + rename)."""
+    """Write image bytes to a cache path atomically (tmp + rename).
+
+    Refuses anything that is not an image. On 2026-07-14 the NAS answered
+    replica thumbnail fetches with its HTML page (200, during a restart), the
+    replica cached 757 of them as `{id}_thumb.jpg`, and those tiles stayed
+    broken for months. Raising here turns that into a 502 the browser retries.
+    """
+    from .index import _image_header_ok
+    if not _image_header_ok(data[:16]):
+        raise ValueError(f"not an image ({data[:15]!r}); not caching {os.path.basename(path)}")
     tmp = f"{path}.tmp.{os.getpid()}"
     with open(tmp, "wb") as fh:
         fh.write(data)
@@ -682,7 +711,7 @@ def _video_image(photo_id: int, state: dict, size: str):
         name = (video_api.replica_poster_name(photo_id, size, state) if _nas_url
                 else f"{photo_id}_{size}.jpg")
         cache_path = os.path.join(cache_dir, name)
-        if os.path.exists(cache_path):
+        if _cached_image(cache_path):
             return FileResponse(cache_path, media_type="image/jpeg", headers=_NO_CACHE)
         if _nas_url:
             # The NAS answers with the poster, or a placeholder SVG when it has
@@ -1074,7 +1103,7 @@ def api_face_crop(face_id: int, size: int = Query(200, ge=50, le=800)):
     """
     cache_dir = _ensure_face_crop_dir()
     cache_path = os.path.join(cache_dir, f"{face_id}_{size}.jpg")
-    if os.path.exists(cache_path):
+    if _cached_image(cache_path):
         return FileResponse(
             cache_path, media_type="image/jpeg",
             headers={"Cache-Control": "public, max-age=86400"},
